@@ -27,6 +27,7 @@ import os
 import glob
 import re
 import pickle
+import warnings
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -896,6 +897,44 @@ class SpectralMap:
         return image, specmap_y, specmap_y_shift, specmap_p, minpix, maxpix, amps
 
 
+def _bilinear_sample(image, x, y):
+    """
+    Bilinearly sample a (res, res) image on the [-1, 1] x [-1, 1] sky-plane
+    grid produced by starry's ``Map.render(projection="ortho")`` (row index
+    increasing with sky-plane y, column index increasing with sky-plane x;
+    see ``compute_ortho_grid_inc_obl`` in starry's core ops).
+
+    Parameters
+    ----------
+    image : (res, res) array
+    x, y : array
+        Sky-plane coordinates in [-1, 1] at which to sample.
+
+    Returns
+    -------
+    array, same shape as x/y.
+    """
+    res = image.shape[0]
+    fx = np.clip((x + 1.0) / 2.0 * (res - 1), 0, res - 1)
+    fy = np.clip((y + 1.0) / 2.0 * (res - 1), 0, res - 1)
+    x0 = np.floor(fx).astype(int)
+    y0 = np.floor(fy).astype(int)
+    x1 = np.clip(x0 + 1, 0, res - 1)
+    y1 = np.clip(y0 + 1, 0, res - 1)
+    wx = fx - x0
+    wy = fy - y0
+    v00 = image[y0, x0]
+    v01 = image[y0, x1]
+    v10 = image[y1, x0]
+    v11 = image[y1, x1]
+    return (
+        v00 * (1 - wx) * (1 - wy)
+        + v01 * wx * (1 - wy)
+        + v10 * (1 - wx) * wy
+        + v11 * wx * wy
+    )
+
+
 # ---------------------------------------------------------------------------
 # Planet class
 # ---------------------------------------------------------------------------
@@ -930,6 +969,16 @@ class Planet:
         orb_inc=90.0,              # Orbital inclination in degrees
         ecc=0.0,                   # Orbital eccentricity
         omega=0.0,                 # Longitude of ascending node in degrees
+        glint_sigma=0.15,          # Cox-Munk RMS wave slope (dimensionless; ~0.15 -> ~4 m/s wind)
+        n_water=1.34,              # Refractive index of liquid water (scalar or array over wav)
+        glint_grid_n=11,           # Points per axis of the local specular-patch quadrature grid
+        glint_grid_width=5.0,      # Half-width of the quadrature patch, in units of glint_sigma
+        glint_render_res=101,      # Resolution of the per-timestep ocean-mask render used to
+                                    # look up ocean fraction at each quadrature point
+        ocean_mask=None,           # 2D array (values in [0, 1]) giving ocean fraction per pixel,
+                                    # e.g. `spectral_map.map == spectral_map.ocean_id`. Required
+                                    # for `specular_flux`; if None, glint is always zero.
+        glint_smoothing=None,      # Smoothing passed to the internal ocean-mask map's `.load()`
     ):
         self.specmap = specmap
         self.scalarmap = scalarmap
@@ -944,6 +993,11 @@ class Planet:
         self.orb_inc = orb_inc
         self.ecc = ecc
         self.omega = omega
+        self.glint_sigma = glint_sigma
+        self.n_water = n_water
+        self.glint_grid_n = glint_grid_n
+        self.glint_grid_width = glint_grid_width
+        self.glint_render_res = glint_render_res
 
         self._obl = obl
         self._p_inc = p_inc
@@ -998,6 +1052,29 @@ class Planet:
         self.specmap.obl = self._obl
         self.specmap.inc = self._p_inc
 
+        # Ocean mask map: a `reflected=False` map loaded with a binary
+        # ocean/land image, used to look up the ocean fraction at a given
+        # sky-projected point by rendering its orthographic projection (see
+        # `specular_flux`) and bilinearly sampling it. Rendering reuses
+        # starry's own rotation/projection code (obl, inc, theta) instead of
+        # re-deriving the body-frame <-> sky-frame transform by hand, and
+        # `reflected=False` is used deliberately since we want the raw
+        # surface pattern, not a Lambertian-shaded intensity.
+        #
+        # `specmap` here is the compiled `starry.Map` (e.g. the output of
+        # `SpectralMap.get_specmap()`), which carries no pixel-level surface
+        # classification -- that only exists on the `SpectralMap` wrapper.
+        # So the ocean mask must be supplied explicitly via `ocean_mask`.
+        if ocean_mask is None:
+            self._ocean_mask_map = None
+        else:
+            self._ocean_mask_map = starry.Map(ydeg=self.specmap.ydeg, reflected=False)
+            self._ocean_mask_map.load(
+                ocean_mask, smoothing=glint_smoothing, force_psd=True
+            )
+            self._ocean_mask_map.obl = self._obl
+            self._ocean_mask_map.inc = self._p_inc
+
     @property
     def obl(self):
         return self._obl
@@ -1008,6 +1085,8 @@ class Planet:
         self.planet_pos.obl = value
         self.specmap.obl = value
         self.scalarmap.obl = value
+        if self._ocean_mask_map is not None:
+            self._ocean_mask_map.obl = value
 
     @property
     def p_inc(self):
@@ -1019,6 +1098,8 @@ class Planet:
         self.planet_pos.inc = value
         self.specmap.inc = value
         self.scalarmap.inc = value
+        if self._ocean_mask_map is not None:
+            self._ocean_mask_map.inc = value
 
     @property
     def theta_init(self):
@@ -1074,6 +1155,206 @@ class Planet:
     def get_phase(self, time):
         """Orbital phase (degrees) at observation times (minutes)."""
         return self._phase_init + time / (self.porb * 24 * 60.0) * 360.0
+
+    def specular_flux(self, theta, xs, ys, zs, wav=None, star_spec=None):
+        """
+        Compute specular (ocean glint) flux reflected toward the observer.
+
+        Model
+        -----
+        The specular ("glint") point is where the local surface normal
+        equals the half-vector between the star direction and the observer
+        direction, ``h = normalize(s_hat + v_hat)``, with ``v_hat = (0,0,1)``
+        (starry's observer convention). Reflectance there is governed by
+        the Cox & Munk (1954) wind-roughened water surface model, evaluated
+        on a small tangent-plane quadrature patch around the geometric
+        specular point (rather than treated as a single mirror point, so
+        that surface roughness broadens it into a finite glint spot):
+
+            rho(loc) = pi * R_F(omega) * P(theta_n)
+                       / (4 * cos(theta_i) * cos(theta_r) * cos(theta_n)^4)
+
+        where ``R_F`` is the unpolarized Fresnel reflectance at incidence
+        angle ``omega`` (angle between the star direction and the facet
+        normal ``h``, constant across the patch since Fresnel physics
+        happens at the reflecting facet, not at each candidate location),
+        ``P`` is the isotropic Cox-Munk Gaussian slope distribution with
+        variance ``glint_sigma**2``, and ``theta_n`` is the tilt of each
+        candidate location's own local (radial) normal away from ``h``.
+        Integrating over the patch, the local ``cos(theta_i)*cos(theta_r)``
+        factors cancel against the projected-area / solid-angle terms,
+        leaving
+
+            F_glint / F_star = R_F(omega) / |s|^2 * (pi / 4)
+                * sum_grid [ ocean_frac(loc) * P(theta_n) / cos(theta_n)^4 ]
+                * dA
+
+        where ``|s|`` is the star-planet separation in units of Rp (so
+        ``1/|s|^2`` is the same ``(Rp/a)^2`` dilution factor starry's own
+        Lambertian ``flux()`` applies), and ``ocean_frac`` is looked up via
+        the internal ocean-mask map (see ``__init__``). This mirrors the
+        normalization already used elsewhere in this module (e.g.
+        ``flux_perfect`` in ``compute_flux``), so it is directly additive
+        with ``specmap.flux() * star_spec``.
+
+        Only ocean pixels contribute. Land snow/ice is treated as diffuse
+        (already captured by the Lambertian ``snow_spec``/``coast_spec``
+        albedo maps) since granular snow does not produce a coherent
+        specular glint the way smooth open water does.
+
+        Parameters
+        ----------
+        theta : array
+            Rotational phase angle (degrees), same convention as
+            ``specmap.flux``.
+        xs, ys, zs : array
+            Star position relative to the planet, in units of Rp (observer
+            frame; same convention as ``specmap.flux``).
+        wav : array, optional
+            Wavelength grid (microns). Defaults to ``self.specmap.wav``.
+        star_spec : array, optional
+            Incident stellar spectrum, same convention as ``compute_flux``.
+            Defaults to ``self.star_spec``.
+
+        Returns
+        -------
+        flux_glint : (ntime, nwav) array
+            Specular flux at the observer, in the same units as
+            ``specmap.flux() * star_spec``.
+        """
+        if wav is None:
+            wav = self.specmap.wav
+        if star_spec is None:
+            star_spec = self.star_spec
+
+        if self._ocean_mask_map is None:
+            warnings.warn(
+                "Planet was constructed without `ocean_mask`; specular_flux "
+                "is identically zero. Pass `ocean_mask` to Planet() to "
+                "enable ocean glint."
+            )
+            return np.zeros((len(np.atleast_1d(theta)), len(np.atleast_1d(wav))))
+
+        theta = np.atleast_1d(np.asarray(theta, dtype=float))
+        xs = np.atleast_1d(np.asarray(xs, dtype=float))
+        ys = np.atleast_1d(np.asarray(ys, dtype=float))
+        zs = np.atleast_1d(np.asarray(zs, dtype=float))
+        wav = np.atleast_1d(np.asarray(wav, dtype=float))
+        ntime = len(theta)
+        nwav = len(wav)
+
+        n_water = np.atleast_1d(np.asarray(self.n_water, dtype=float))
+        if n_water.size == 1:
+            n_water = np.full(nwav, n_water[0])
+        elif n_water.size != nwav:
+            raise ValueError(
+                "n_water must be a scalar or an array matching len(wav)."
+            )
+
+        flux_glint = np.zeros((ntime, nwav))
+
+        # Star direction and observer direction (starry sky convention)
+        s_norm = np.sqrt(xs ** 2 + ys ** 2 + zs ** 2)
+        sx, sy, sz = xs / s_norm, ys / s_norm, zs / s_norm
+        vz = 1.0
+
+        hx = sx
+        hy = sy
+        hz = sz + vz
+        h_norm = np.sqrt(hx ** 2 + hy ** 2 + hz ** 2)
+        valid = h_norm > 1e-8
+        hx = np.divide(hx, h_norm, out=np.zeros_like(hx), where=valid)
+        hy = np.divide(hy, h_norm, out=np.zeros_like(hy), where=valid)
+        hz = np.divide(hz, h_norm, out=np.zeros_like(hz), where=valid)
+
+        # Angle of incidence on the facet (= angle of reflection, by
+        # construction, since h bisects s and v)
+        cos_omega = hx * sx + hy * sy + hz * sz
+        visible = valid & (cos_omega > 0) & (hz > 0)
+
+        if not np.any(visible):
+            return flux_glint
+
+        # Fresnel reflectance (unpolarized average) at the specular facet
+        sin_omega2 = np.clip(1.0 - cos_omega ** 2, 0.0, 1.0)
+        R_F = np.zeros((ntime, nwav))
+        idx = np.where(visible)[0]
+        for i in idx:
+            sin_t2 = np.clip(sin_omega2[i] / n_water ** 2, 0.0, 1.0)
+            cos_t = np.sqrt(1.0 - sin_t2)
+            rs = (cos_omega[i] - n_water * cos_t) / (cos_omega[i] + n_water * cos_t)
+            rp = (n_water * cos_omega[i] - cos_t) / (n_water * cos_omega[i] + cos_t)
+            R_F[i] = 0.5 * (rs ** 2 + rp ** 2)
+
+        # Local tangent-plane basis at each specular point
+        # (e1, e2, h) form a right-handed orthonormal frame
+        ref = np.zeros((ntime, 3))
+        ref[:, 0] = 1.0
+        # Avoid ref parallel to h (only matters where |hx|~1, i.e. near the
+        # pole of the tangent frame; swap reference axis there)
+        near_pole = np.abs(hx) > 0.9
+        ref[near_pole] = np.array([0.0, 1.0, 0.0])
+
+        hvec = np.stack([hx, hy, hz], axis=-1)
+        e1 = ref - hvec * np.sum(ref * hvec, axis=-1, keepdims=True)
+        e1 /= np.linalg.norm(e1, axis=-1, keepdims=True)
+        e2 = np.cross(hvec, e1)
+
+        # Quadrature grid of tangent-plane offsets, in units of glint_sigma
+        n_grid = self.glint_grid_n
+        w = self.glint_grid_width
+        offsets = np.linspace(-w, w, n_grid) * self.glint_sigma
+        dA = (offsets[1] - offsets[0]) ** 2 if n_grid > 1 else 1.0
+        ga, gb = np.meshgrid(offsets, offsets, indexing="ij")
+        ga = ga.ravel()
+        gb = gb.ravel()
+        n_pts = len(ga)
+
+        sigma2 = self.glint_sigma ** 2
+
+        for i in idx:
+            # Candidate surface locations near the specular point
+            loc = (
+                hvec[i][None, :]
+                + ga[:, None] * e1[i][None, :]
+                + gb[:, None] * e2[i][None, :]
+            )
+            loc /= np.linalg.norm(loc, axis=-1, keepdims=True)
+            lx, ly, lz = loc[:, 0], loc[:, 1], loc[:, 2]
+
+            cos_i = sx[i] * lx + sy[i] * ly + sz[i] * lz  # local incidence
+            cos_r = lz  # local viewing angle (v_hat = (0,0,1))
+            cos_n = hx[i] * lx + hy[i] * ly + hz[i] * lz  # facet tilt from h
+            cos_n = np.clip(cos_n, 1e-6, 1.0)
+
+            patch_visible = (cos_i > 0) & (cos_r > 0)
+            if not np.any(patch_visible):
+                continue
+
+            tan2_n = (1.0 - cos_n ** 2) / cos_n ** 2
+            P = np.exp(-tan2_n / sigma2) / (np.pi * sigma2)
+
+            weight = np.where(patch_visible, P / cos_n ** 4, 0.0)
+
+            # Ocean fraction at each candidate location (sky-projected x,y).
+            # `Map.intensity()` only accepts body-fixed (lat, lon), not a
+            # sky-projected point, so there is no direct per-point lookup;
+            # instead render the ocean-mask map's orthographic projection at
+            # this theta (which does apply obl/inc/theta via starry's own
+            # rotation code) and bilinearly sample it at each grid point.
+            ocean_image = np.asarray(
+                self._ocean_mask_map.render(
+                    res=self.glint_render_res, projection="ortho", theta=theta[i]
+                )
+            )
+            ocean_image = np.nan_to_num(ocean_image, nan=0.0)
+            ocean_frac = _bilinear_sample(ocean_image, lx, ly)
+            ocean_frac = np.clip(ocean_frac, 0.0, 1.0)
+
+            patch_sum = np.sum(weight * ocean_frac) * dA
+            flux_glint[i] = R_F[i] * (np.pi / 4.0) * patch_sum / s_norm[i] ** 2
+
+        return flux_glint * star_spec
 
 
 # ---------------------------------------------------------------------------
@@ -1207,9 +1488,30 @@ class ReflectObservation:
         self.phase = self._Planet.get_phase(self.t_eval)
         self.x, self.y, self.z, self.ang_sep = self._Planet.get_system_positions(self.t_eval)
 
-    def compute_flux(self):
-        """Compute planet reflected flux and perfect-sphere flux at all t_eval times."""
-        flux = (
+    def compute_flux(self, include_glint=True):
+        """
+        Compute planet reflected flux and perfect-sphere flux at all t_eval times.
+
+        Parameters
+        ----------
+        include_glint : bool
+            Whether to add the specular ocean-glint contribution
+            (``Planet.specular_flux``) on top of the diffuse Lambertian
+            flux. Default True.
+
+        Returns
+        -------
+        flux_total : (ntime, nwav) array
+            Diffuse + glint flux (glint is zero everywhere if
+            ``include_glint=False``).
+        flux_diffuse : (ntime, nwav) array
+            Diffuse (Lambertian) flux only.
+        flux_glint : (ntime, nwav) array
+            Specular glint flux only (zeros if ``include_glint=False``).
+        flux_perfect : (ntime, nwav) array
+            Reference flux of a unit-albedo Lambertian sphere.
+        """
+        flux_diffuse = (
             self.Planet.specmap.flux(
                 theta=self.theta,
                 xs=self.x,
@@ -1219,6 +1521,20 @@ class ReflectObservation:
             )
             * self.Planet.star_spec
         )
+
+        if include_glint:
+            flux_glint = self.Planet.specular_flux(
+                theta=self.theta,
+                xs=self.x,
+                ys=self.y,
+                zs=self.z,
+                wav=self.wav,
+                star_spec=self.Planet.star_spec,
+            )
+        else:
+            flux_glint = np.zeros_like(flux_diffuse)
+
+        flux_total = flux_diffuse + flux_glint
 
         planet_perfect = starry.Map(
             ydeg=self.Planet.specmap.ydeg, reflected=True, nw=len(self.wav), wav=self.wav
@@ -1237,24 +1553,38 @@ class ReflectObservation:
             * self.Planet.star_spec
         )
 
-        return flux, flux_perfect
+        return flux_total, flux_diffuse, flux_glint, flux_perfect
 
-    def integrate_over_texp(self):
+    def integrate_over_texp(self, include_glint=True):
         """
         Integrate the planet flux over each exposure window.
+
+        Parameters
+        ----------
+        include_glint : bool
+            Passed through to ``compute_flux``. Default True.
 
         Returns
         -------
         int_flux : (num_nights, obs_per_night, nwav) array
+            Diffuse + glint flux, integrated over each exposure.
+        int_flux_diffuse : (num_nights, obs_per_night, nwav) array
+            Diffuse-only flux, integrated over each exposure.
+        int_flux_glint : (num_nights, obs_per_night, nwav) array
+            Glint-only flux, integrated over each exposure.
         int_stellar : (num_nights, obs_per_night, nwav) array
         int_flux_perfect : (num_nights, obs_per_night, nwav) array
         obs_params : dict with keys x, y, z, theta, ang_sep, obs_phase
         """
         int_flux = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
+        int_flux_diffuse = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
+        int_flux_glint = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
         int_stellar = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
         int_flux_perfect = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
 
-        flux, flux_perfect = self.compute_flux()
+        flux, flux_diffuse, flux_glint, flux_perfect = self.compute_flux(
+            include_glint=include_glint
+        )
 
         if self.num_nights == 1:
             self.obs_params = {
@@ -1268,6 +1598,12 @@ class ReflectObservation:
             start = int(self.t_obs[0] / self.comp_time)
             end = start + int(self.texp / self.comp_time) - 1
             int_flux[0] = integrate.simpson(flux[start:end], dx=self.comp_time * 60.0, axis=0)
+            int_flux_diffuse[0] = integrate.simpson(
+                flux_diffuse[start:end], dx=self.comp_time * 60.0, axis=0
+            )
+            int_flux_glint[0] = integrate.simpson(
+                flux_glint[start:end], dx=self.comp_time * 60.0, axis=0
+            )
             int_stellar[0] = self.Planet.star_spec * (end - start) * self.comp_time * 60.0
             int_flux_perfect[0] = integrate.simpson(
                 flux_perfect[start:end], dx=self.comp_time * 60.0, axis=0
@@ -1287,7 +1623,14 @@ class ReflectObservation:
             self.obs_params["ang_sep"][1] = self.ang_sep[end]
             self.obs_params["obs_phase"][1] = self.phase[end]
 
-        return int_flux, int_stellar, int_flux_perfect, self.obs_params
+        return (
+            int_flux,
+            int_flux_diffuse,
+            int_flux_glint,
+            int_stellar,
+            int_flux_perfect,
+            self.obs_params,
+        )
 
     def noise_det(self):
         """Detector noise over spectrometer aperture (electrons)."""
@@ -1372,7 +1715,7 @@ class ReflectObservation:
     def nobj(self, flux=None):
         """Object photon count per resolution element in the exposure."""
         if flux is None:
-            flux, _, _, _ = self.integrate_over_texp()
+            flux, _, _, _, _, _ = self.integrate_over_texp()
         return (
             self.telescope.slit_eff_interp(self.wav)
             * self.total_eff()
@@ -1385,14 +1728,29 @@ class ReflectObservation:
         """Signal-to-noise ratio per resolution element."""
         return np.sqrt(self.nobj() / self.noise_per_res_elem_from_nobj())
 
-    def generate_obs(self, if_plot=True):
+    def generate_obs(self, if_plot=True, include_glint=True):
         """
         Generate a synthetic observation.
 
-        Returns flux, noisy obs, noise, albedo spectra, contrast spectra,
-        and obs_params dict.
+        Parameters
+        ----------
+        if_plot : bool
+            Whether to generate the diagnostic plot (of the total flux).
+        include_glint : bool
+            Whether to include the specular ocean-glint contribution.
+            Default True.
+
+        Returns flux (total), diffuse flux, glint flux, noisy obs, noise,
+        albedo spectra, contrast spectra, and obs_params dict.
         """
-        flux, flux_stellar, flux_perfect, obs_params = self.integrate_over_texp()
+        (
+            flux,
+            flux_diffuse,
+            flux_glint,
+            flux_stellar,
+            flux_perfect,
+            obs_params,
+        ) = self.integrate_over_texp(include_glint=include_glint)
         noise = self.noise_per_res_elem_from_nobj(flux=flux)
         obs_data = flux + np.random.normal(0, noise, flux.shape)
         albedo = flux / flux_perfect
@@ -1411,7 +1769,7 @@ class ReflectObservation:
             )
 
         return (
-            flux, obs_data, noise,
+            flux, flux_diffuse, flux_glint, obs_data, noise,
             albedo, albedo_noise, albedo_err,
             contrast, contrast_noise, contrast_err,
             obs_params,
