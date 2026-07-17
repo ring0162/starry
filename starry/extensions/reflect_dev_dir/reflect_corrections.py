@@ -943,6 +943,54 @@ def _bilinear_sample(image, x, y):
     )
 
 
+_C_KM_S = 299792.458  # speed of light, km/s
+
+
+def _doppler_shift_rows(wav, flux_2d, radial_velocity):
+    """
+    Doppler-shift each row of a (ntime, nwav) flux array onto a fixed
+    wavelength grid, given a per-row line-of-sight velocity.
+
+    This represents the orbital-motion Doppler shift of the planet's
+    reflected spectrum (see ``Planet.get_radial_velocity``): the spectral
+    shape carried by ``flux_2d`` (star spectrum features and the planet's
+    own wavelength-dependent reflectance) is treated as a single rigid
+    spectrum shifted by the planet's net radial velocity, which is the
+    standard simplification used for reflected-light Doppler estimates
+    (rather than separately tracking the star-to-planet and
+    planet-to-observer legs of the light path).
+
+    For a source with line-of-sight velocity ``v`` (positive = receding),
+    the wavelength observed at the fixed grid position ``wav[j]``
+    corresponds to rest-frame wavelength ``wav[j] / (1 + v/c)``. Each row
+    is therefore linearly interpolated at those query wavelengths.
+
+    Parameters
+    ----------
+    wav : (nwav,) array
+        Wavelength grid (microns or any consistent unit).
+    flux_2d : (ntime, nwav) array
+        Un-shifted flux, one row per time sample.
+    radial_velocity : (ntime,) array
+        Line-of-sight velocity per row, km/s, positive = receding.
+
+    Returns
+    -------
+    (ntime, nwav) array
+    """
+    wav = np.asarray(wav, dtype=float)
+    flux_2d = np.atleast_2d(np.asarray(flux_2d, dtype=float))
+    radial_velocity = np.atleast_1d(np.asarray(radial_velocity, dtype=float))
+
+    shifted = np.empty_like(flux_2d)
+    for i in range(flux_2d.shape[0]):
+        query_wav = wav / (1.0 + radial_velocity[i] / _C_KM_S)
+        shifted[i] = np.interp(
+            query_wav, wav, flux_2d[i], left=flux_2d[i, 0], right=flux_2d[i, -1]
+        )
+    return shifted
+
+
 # ---------------------------------------------------------------------------
 # Planet class
 # ---------------------------------------------------------------------------
@@ -1163,6 +1211,54 @@ class Planet:
     def get_phase(self, time):
         """Orbital phase (degrees) at observation times (minutes)."""
         return self._phase_init + time / (self.porb * 24 * 60.0) * 360.0
+
+    def get_radial_velocity(self, time, dt=1e-4):
+        """
+        Planet's line-of-sight (radial) velocity at the given times, in km/s.
+
+        Positive values indicate the planet is receding from the observer
+        (redshift); negative values indicate it is approaching (blueshift) --
+        the standard astronomical convention. This is the orbital-motion
+        contribution only (the star's own reflex motion is not included,
+        since it is many orders of magnitude smaller and is not part of the
+        planet's own Doppler signature).
+
+        Computed via central finite-difference differentiation of the
+        planet's z-position from starry's own Keplerian solver, rather than
+        an independent analytic formula, so it stays automatically
+        consistent with whatever orbital elements/eccentricity solver
+        starry itself uses. starry's +z axis points toward the observer
+        (verified empirically: at t0, the secondary's z exceeds the
+        primary's z, consistent with t0 being defined as inferior
+        conjunction / mid-transit), so an increasing z means the body is
+        approaching -- hence the sign flip below.
+
+        Parameters
+        ----------
+        time : array
+            Times in minutes (same convention as ``get_theta``/``get_phase``/
+            ``get_system_positions``).
+        dt : float
+            Finite-difference half-step, in days. Default 1e-4 days
+            (~8.6 s), small relative to any physically reasonable orbital
+            period.
+
+        Returns
+        -------
+        array, km/s
+        """
+        time = np.atleast_1d(np.asarray(time, dtype=float))
+        t_days = time / 24.0 / 60.0
+
+        _, _, z_plus = self.system.position(t_days + dt)
+        _, _, z_minus = self.system.position(t_days - dt)
+
+        # Index 1 = secondary (planet); index 0 = primary (star), per the
+        # starry.System(primary, secondary) construction in __init__.
+        dz_dt_km_per_day = (z_plus[1] - z_minus[1]) / (2.0 * dt)
+        dz_dt_km_per_s = dz_dt_km_per_day / 86400.0
+
+        return -dz_dt_km_per_s
 
     def specular_flux(self, theta, xs, ys, zs, wav=None, star_spec=None):
         """
@@ -1496,7 +1592,7 @@ class ReflectObservation:
         self.phase = self._Planet.get_phase(self.t_eval)
         self.x, self.y, self.z, self.ang_sep = self._Planet.get_system_positions(self.t_eval)
 
-    def compute_flux(self, include_glint=True):
+    def compute_flux(self, include_glint=True, include_orbital_doppler=True):
         """
         Compute planet reflected flux and perfect-sphere flux at all t_eval times.
 
@@ -1506,6 +1602,19 @@ class ReflectObservation:
             Whether to add the specular ocean-glint contribution
             (``Planet.specular_flux``) on top of the diffuse Lambertian
             flux. Default True.
+        include_orbital_doppler : bool
+            Whether to Doppler-shift the reflected spectrum at each t_eval
+            sample by the planet's instantaneous orbital radial velocity
+            (see ``Planet.get_radial_velocity``). This captures the
+            wavelength smearing that accumulates when a single exposure
+            spans enough of the orbit for the planet's line-of-sight
+            velocity to change appreciably -- negligible at low resolving
+            power, but can exceed a resolution element for long exposures
+            at high rpow (e.g. rpow=100000, texp on the order of hours, for
+            a close-in planet like Proxima Centauri b). Applied identically
+            to the diffuse, glint, and reference-sphere flux so that their
+            ratio (apparent albedo) is unaffected by the star's own
+            spectral features shifting. Default True.
 
         Returns
         -------
@@ -1542,8 +1651,6 @@ class ReflectObservation:
         else:
             flux_glint = np.zeros_like(flux_diffuse)
 
-        flux_total = flux_diffuse + flux_glint
-
         planet_perfect = starry.Map(
             ydeg=self.Planet.specmap.ydeg, reflected=True, nw=len(self.wav), wav=self.wav
         )
@@ -1561,9 +1668,18 @@ class ReflectObservation:
             * self.Planet.star_spec
         )
 
+        if include_orbital_doppler:
+            radial_velocity = self.Planet.get_radial_velocity(self.t_eval)
+            flux_diffuse = _doppler_shift_rows(self.wav, flux_diffuse, radial_velocity)
+            if include_glint:
+                flux_glint = _doppler_shift_rows(self.wav, flux_glint, radial_velocity)
+            flux_perfect = _doppler_shift_rows(self.wav, flux_perfect, radial_velocity)
+
+        flux_total = flux_diffuse + flux_glint
+
         return flux_total, flux_diffuse, flux_glint, flux_perfect
 
-    def integrate_over_texp(self, include_glint=True):
+    def integrate_over_texp(self, include_glint=True, include_orbital_doppler=True):
         """
         Integrate the planet flux over each exposure window.
 
@@ -1571,6 +1687,12 @@ class ReflectObservation:
         ----------
         include_glint : bool
             Passed through to ``compute_flux``. Default True.
+        include_orbital_doppler : bool
+            Passed through to ``compute_flux``. Default True. Note
+            ``int_stellar`` (the star's own direct flux) is never
+            Doppler-shifted by this -- it does not pass through the
+            planet's reflection, so it does not carry the planet's
+            orbital radial-velocity signature.
 
         Returns
         -------
@@ -1591,7 +1713,7 @@ class ReflectObservation:
         int_flux_perfect = np.zeros((self.num_nights, self.obs_per_night, len(self.wav)))
 
         flux, flux_diffuse, flux_glint, flux_perfect = self.compute_flux(
-            include_glint=include_glint
+            include_glint=include_glint, include_orbital_doppler=include_orbital_doppler
         )
 
         if self.num_nights == 1:
@@ -1736,7 +1858,7 @@ class ReflectObservation:
         """Signal-to-noise ratio per resolution element."""
         return np.sqrt(self.nobj() / self.noise_per_res_elem_from_nobj())
 
-    def generate_obs(self, if_plot=True, include_glint=True):
+    def generate_obs(self, if_plot=True, include_glint=True, include_orbital_doppler=True):
         """
         Generate a synthetic observation.
 
@@ -1747,6 +1869,11 @@ class ReflectObservation:
         include_glint : bool
             Whether to include the specular ocean-glint contribution.
             Default True.
+        include_orbital_doppler : bool
+            Whether to Doppler-shift the reflected spectrum by the planet's
+            instantaneous orbital radial velocity at each oversampled
+            (comp_time) sample before integrating over each exposure. See
+            ``compute_flux`` for when this matters. Default True.
 
         Returns flux (total), diffuse flux, glint flux, noisy obs, noise,
         albedo spectra, contrast spectra, and obs_params dict.
@@ -1758,7 +1885,9 @@ class ReflectObservation:
             flux_stellar,
             flux_perfect,
             obs_params,
-        ) = self.integrate_over_texp(include_glint=include_glint)
+        ) = self.integrate_over_texp(
+            include_glint=include_glint, include_orbital_doppler=include_orbital_doppler
+        )
         noise = self.noise_per_res_elem_from_nobj(flux=flux)
         obs_data = flux + np.random.normal(0, noise, flux.shape)
         # `flux_perfect` is built from a map with `amp` set directly to 1.0.
