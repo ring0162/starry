@@ -27,6 +27,7 @@ import os
 import glob
 import re
 import pickle
+import warnings
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -974,6 +975,10 @@ class Planet:
         glint_grid_width=5.0,      # Half-width of the quadrature patch, in units of glint_sigma
         glint_render_res=101,      # Resolution of the per-timestep ocean-mask render used to
                                     # look up ocean fraction at each quadrature point
+        ocean_mask=None,           # 2D array (values in [0, 1]) giving ocean fraction per pixel,
+                                    # e.g. `spectral_map.map == spectral_map.ocean_id`. Required
+                                    # for `specular_flux`; if None, glint is always zero.
+        glint_smoothing=None,      # Smoothing passed to the internal ocean-mask map's `.load()`
     ):
         self.specmap = specmap
         self.scalarmap = scalarmap
@@ -1055,15 +1060,20 @@ class Planet:
         # re-deriving the body-frame <-> sky-frame transform by hand, and
         # `reflected=False` is used deliberately since we want the raw
         # surface pattern, not a Lambertian-shaded intensity.
-        self._ocean_mask_map = starry.Map(ydeg=self.specmap.ydeg, reflected=False)
-        ocean_image = np.where(
-            self.specmap.map == self.specmap.ocean_id, 1.0, 0.0
-        )
-        self._ocean_mask_map.load(
-            ocean_image, smoothing=self.specmap.smoothing, force_psd=True
-        )
-        self._ocean_mask_map.obl = self._obl
-        self._ocean_mask_map.inc = self._p_inc
+        #
+        # `specmap` here is the compiled `starry.Map` (e.g. the output of
+        # `SpectralMap.get_specmap()`), which carries no pixel-level surface
+        # classification -- that only exists on the `SpectralMap` wrapper.
+        # So the ocean mask must be supplied explicitly via `ocean_mask`.
+        if ocean_mask is None:
+            self._ocean_mask_map = None
+        else:
+            self._ocean_mask_map = starry.Map(ydeg=self.specmap.ydeg, reflected=False)
+            self._ocean_mask_map.load(
+                ocean_mask, smoothing=glint_smoothing, force_psd=True
+            )
+            self._ocean_mask_map.obl = self._obl
+            self._ocean_mask_map.inc = self._p_inc
 
     @property
     def obl(self):
@@ -1075,7 +1085,8 @@ class Planet:
         self.planet_pos.obl = value
         self.specmap.obl = value
         self.scalarmap.obl = value
-        self._ocean_mask_map.obl = value
+        if self._ocean_mask_map is not None:
+            self._ocean_mask_map.obl = value
 
     @property
     def p_inc(self):
@@ -1087,7 +1098,8 @@ class Planet:
         self.planet_pos.inc = value
         self.specmap.inc = value
         self.scalarmap.inc = value
-        self._ocean_mask_map.inc = value
+        if self._ocean_mask_map is not None:
+            self._ocean_mask_map.inc = value
 
     @property
     def theta_init(self):
@@ -1214,6 +1226,14 @@ class Planet:
             wav = self.specmap.wav
         if star_spec is None:
             star_spec = self.star_spec
+
+        if self._ocean_mask_map is None:
+            warnings.warn(
+                "Planet was constructed without `ocean_mask`; specular_flux "
+                "is identically zero. Pass `ocean_mask` to Planet() to "
+                "enable ocean glint."
+            )
+            return np.zeros((len(np.atleast_1d(theta)), len(np.atleast_1d(wav))))
 
         theta = np.atleast_1d(np.asarray(theta, dtype=float))
         xs = np.atleast_1d(np.asarray(xs, dtype=float))
