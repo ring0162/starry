@@ -66,7 +66,9 @@ import starry
 starry.config.lazy = False
 starry.config.quiet = True
 
-from starry.extensions.reflect_dev_dir.reflect_corrections import Planet, _bilinear_sample
+from starry.extensions.reflect_dev_dir.reflect_corrections import (
+    Planet, _bilinear_sample, _doppler_shift_rows,
+)
 from starry.extensions.reflect_dev_dir.proxima_phase_grid import (
     OUT_DIR, SLIT_EFF_DIR,
     P_ORB_DAYS, SEMI_A_AU, DIST_PC, RSTAR_RSUN, MSINI_MEARTH, M_MAX_MEARTH,
@@ -293,7 +295,7 @@ def coadd_run(spectra, iwa_visible):
 # ---------------------------------------------------------------------------
 def compute_perfect_reflector_coadd(planet, t_exp_centers_min, wav,
                                        oversample=OVERSAMPLE_N, order=OVERSAMPLE_ORDER,
-                                       cadence_min=CADENCE_MIN):
+                                       cadence_min=CADENCE_MIN, include_orbital_doppler=True):
     """
     Idealized 100%-albedo, spatially-uniform ("perfect reflector") reference
     signal, co-added the same way as the real surface (`coadd_run`) at
@@ -335,6 +337,13 @@ def compute_perfect_reflector_coadd(planet, t_exp_centers_min, wav,
     nchunk = len(t_exp_centers_min)
     nover = len(dt_min)
     nwav = flux_fine.shape[1]
+    if include_orbital_doppler:
+        # Same radial velocities compute_chunk() will use for the real
+        # diffuse flux at these same t_fine times, so the reflectance ratio
+        # (real/perfect) stays correct instead of picking up a spurious
+        # artifact from shifting only one side of it.
+        radial_velocity_fine = planet.get_radial_velocity(t_fine)
+        flux_fine = _doppler_shift_rows(wav, flux_fine, radial_velocity_fine)
     flux_fine = flux_fine.reshape(nchunk, nover, nwav)
     spectra_perfect = np.einsum("o,tow->tw", stencil, flux_fine)
 
@@ -705,7 +714,7 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
 def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, specmap, scalarmap,
                                     star_spec, wav, theta_rot0_arr, t_exp_centers_min, prot_days,
                                     phase_init_quad_deg, sweep_deg, log_fh, rotation_mode,
-                                    ocean_mask=None):
+                                    ocean_mask=None, include_orbital_doppler=True):
     n_phases = len(theta_rot0_arr)
     nwav = len(wav)
     n_exp = len(t_exp_centers_min)
@@ -743,7 +752,9 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
     # position (x, y, z) doesn't depend on theta_init, so this is identical
     # for every starting phase in this combination -- compute it once here,
     # not once per phase.
-    perfect_full = compute_perfect_reflector_coadd(planet, t_exp_centers_min, wav)
+    perfect_full = compute_perfect_reflector_coadd(
+        planet, t_exp_centers_min, wav, include_orbital_doppler=include_orbital_doppler,
+    )
 
     t0 = time.time()
     total_nan = 0
@@ -752,7 +763,7 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
         planet.theta_init = theta_rot0 + sweep_deg / 2.0
         result = compute_chunk(
             planet, t_exp_centers_min, oversample=OVERSAMPLE_N, order=OVERSAMPLE_ORDER,
-            cadence_min=CADENCE_MIN, wav=wav,
+            cadence_min=CADENCE_MIN, wav=wav, include_orbital_doppler=include_orbital_doppler,
         )
         diffuse = result["spectra_diffuse"]
         glint = result["spectra_glint"]
@@ -969,10 +980,12 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
 
 
 def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,
-                         actual_overlap_frac, n_phases, quad_phase_init, quad_diag, wav):
+                         actual_overlap_frac, n_phases, quad_phase_init, quad_diag, wav,
+                         include_orbital_doppler=True):
     manifest = dict(
         timestamp=CODE_VERSION_DATE,
         git_commit=_git_commit(),
+        include_orbital_doppler=include_orbital_doppler,
         rotation_mode=rotation_mode,
         prot_days=prot_days,
         p_orb_days=P_ORB_DAYS,
@@ -1008,7 +1021,8 @@ def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, act
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None):
+def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
+         include_orbital_doppler=True):
     os.makedirs(DATA_DIR, exist_ok=True)
     prot_days = ROTATION_MODES[rotation_mode]
 
@@ -1077,6 +1091,7 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None):
                     h5f, i_inc, inc, obl, specmap, scalarmap, star_spec, wav,
                     theta_rot0_arr, t_exp_centers_min, prot_days,
                     quad_phase_init[inc], sweep_deg, log_fh, rotation_mode, ocean_mask=ocean_mask,
+                    include_orbital_doppler=include_orbital_doppler,
                 )
                 all_results[obl][inc] = res
 
@@ -1087,7 +1102,8 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None):
     if not test_mode:
         make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_deg)
     write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,
-                         actual_overlap_frac, n_phases_full, quad_phase_init, quad_diag, wav)
+                         actual_overlap_frac, n_phases_full, quad_phase_init, quad_diag, wav,
+                         include_orbital_doppler=include_orbital_doppler)
     print("\nRUN COMPLETE.", flush=True)
 
 
@@ -1105,5 +1121,13 @@ if __name__ == "__main__":
              "the same HAMSTER_MAP_CACHE used by proxima_phase_grid.py "
              "(doy081_surface_map_ydeg30.npz: ydeg=30, smoothing=0.065, 211 channels).",
     )
+    parser.add_argument(
+        "--no-orbital-doppler", action="store_true",
+        help="Disable the orbital-motion Doppler shift (Planet.get_radial_velocity, "
+             "applied via _doppler_shift_rows) applied by default to the diffuse, "
+             "glint, and perfect-reflector flux -- matches ReflectObservation's own "
+             "include_orbital_doppler=True default.",
+    )
     args = parser.parse_args()
-    main(test_mode=args.test, rotation_mode=args.rotation_mode, hamster_cache=args.hamster_cache)
+    main(test_mode=args.test, rotation_mode=args.rotation_mode, hamster_cache=args.hamster_cache,
+         include_orbital_doppler=not args.no_orbital_doppler)

@@ -69,6 +69,7 @@ from starry.extensions.reflect_dev_dir.reflect_corrections import (
     load_surface_spectra,
     load_other_spectra,
     build_continent_spectra,
+    _doppler_shift_rows,
 )
 
 OUT_DIR = "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/extensions/reflect_dev_dir"
@@ -232,7 +233,7 @@ def build_planet(specmap, scalarmap, star_spec, obliquity_deg, inclination_deg, 
 
 
 def compute_chunk(planet, t_center_min_chunk, oversample=OVERSAMPLE_N, order=OVERSAMPLE_ORDER,
-                   cadence_min=CADENCE_MIN, wav=None):
+                   cadence_min=CADENCE_MIN, wav=None, include_orbital_doppler=True):
     """
     Compute the instantaneous (oversampled, exposure-time-averaged) diffuse
     spectra, the specular glint contribution, and per-center geometric
@@ -287,6 +288,14 @@ def compute_chunk(planet, t_center_min_chunk, oversample=OVERSAMPLE_N, order=OVE
         print(f"    [ERROR] flux() failed for this chunk: {exc}", flush=True)
 
     nwav = flux_fine.shape[1]
+    if include_orbital_doppler:
+        # Applied at the fine (oversampled) resolution, one radial velocity
+        # per sub-exposure sample -- this is what actually captures
+        # intra-exposure Doppler smearing (the velocity changing during a
+        # single 15-min window), not just a single shift per grid point.
+        # Mirrors ReflectObservation.compute_flux exactly.
+        radial_velocity_fine = planet.get_radial_velocity(t_fine)
+        flux_fine = _doppler_shift_rows(wav, flux_fine, radial_velocity_fine)
     flux_fine = flux_fine.reshape(nchunk, nover, nwav)
     spectra_diffuse = np.einsum("o,tow->tw", stencil, flux_fine)
 
@@ -306,6 +315,12 @@ def compute_chunk(planet, t_center_min_chunk, oversample=OVERSAMPLE_N, order=OVE
             spectra_glint = planet.specular_flux(
                 theta=theta_c, xs=x_c, ys=y_c, zs=z_c, wav=wav, star_spec=planet.star_spec,
             )
+            if include_orbital_doppler:
+                # Grid-center resolution (glint isn't oversampled -- see
+                # this function's docstring), so one radial velocity per
+                # grid point, matching theta_c/x_c/y_c/z_c.
+                radial_velocity_c = planet.get_radial_velocity(t_center_min_chunk)
+                spectra_glint = _doppler_shift_rows(wav, spectra_glint, radial_velocity_c)
         except Exception as exc:
             print(f"    [ERROR] specular_flux() failed for this chunk: {exc}", flush=True)
             spectra_glint = np.zeros((nchunk, nwav))
@@ -323,7 +338,8 @@ def compute_chunk(planet, t_center_min_chunk, oversample=OVERSAMPLE_N, order=OVE
 
 
 def compute_perfect_reflector_chunk(planet, t_center_min_chunk, wav, oversample=OVERSAMPLE_N,
-                                       order=OVERSAMPLE_ORDER, cadence_min=CADENCE_MIN):
+                                       order=OVERSAMPLE_ORDER, cadence_min=CADENCE_MIN,
+                                       include_orbital_doppler=True):
     """
     Idealized 100%-albedo, spatially-uniform ("perfect reflector") reference
     flux, at the same oversampled exposure geometry as `compute_chunk`'s
@@ -338,7 +354,11 @@ def compute_perfect_reflector_chunk(planet, t_center_min_chunk, wav, oversample=
     Dividing spectra_glint_off/on by this cancels the stellar spectrum and
     1/d^2 geometric dilution exactly, and the phase-angle illumination
     factor to leading order, isolating the wavelength-dependent surface
-    reflectance.
+    reflectance. `include_orbital_doppler` is applied identically to this
+    and to `compute_chunk`'s diffuse flux (same fine times, same radial
+    velocities) precisely so that ratio stays correct -- Doppler-shifting
+    only one side of it would leak a spurious wavelength-dependent artifact
+    into the reflectance spectrum.
     """
     dt_frac, stencil = oversample_stencil(oversample=oversample, order=order)
     dt_min = dt_frac * cadence_min
@@ -358,6 +378,9 @@ def compute_perfect_reflector_chunk(planet, t_center_min_chunk, wav, oversample=
     nchunk = len(t_center_min_chunk)
     nover = len(dt_min)
     nwav = flux_fine.shape[1]
+    if include_orbital_doppler:
+        radial_velocity_fine = planet.get_radial_velocity(t_fine)
+        flux_fine = _doppler_shift_rows(wav, flux_fine, radial_velocity_fine)
     flux_fine = flux_fine.reshape(nchunk, nover, nwav)
     return np.einsum("o,tow->tw", stencil, flux_fine)
 
@@ -958,7 +981,7 @@ def compute_snr(obs_ctx, flux_rate, texp_min):
 # ---------------------------------------------------------------------------
 def process_combination(h5f, i_inc, inclination_deg, obliquity_deg, specmap, scalarmap,
                           star_spec, wav, theta_orb, t_center_min, n_steps, chunk_size,
-                          log_fh, ocean_mask=None):
+                          log_fh, ocean_mask=None, include_orbital_doppler=True):
     """
     Process one (obliquity, inclination) combination, computing and saving
     BOTH glint-off (diffuse only) and glint-on (diffuse + specular) results
@@ -984,8 +1007,11 @@ def process_combination(h5f, i_inc, inclination_deg, obliquity_deg, specmap, sca
     for start in range(0, n_steps, chunk_size):
         end = min(start + chunk_size, n_steps)
         chunk_t0 = time.time()
-        result = compute_chunk(planet, t_center_min[start:end], wav=wav)
-        perfect_chunk = compute_perfect_reflector_chunk(planet, t_center_min[start:end], wav)
+        result = compute_chunk(planet, t_center_min[start:end], wav=wav,
+                                 include_orbital_doppler=include_orbital_doppler)
+        perfect_chunk = compute_perfect_reflector_chunk(
+            planet, t_center_min[start:end], wav, include_orbital_doppler=include_orbital_doppler,
+        )
         chunk_dt = time.time() - chunk_t0
 
         diffuse_full[start:end] = result["spectra_diffuse"]
@@ -1140,10 +1166,12 @@ def make_summary_plots(all_results, theta_orb, wav, anchors, bounds):
     plt.close(fig)
 
 
-def write_run_manifest(anchors, bounds, n_steps, dtheta_deg, convergence_result, wav, surface="hamster"):
+def write_run_manifest(anchors, bounds, n_steps, dtheta_deg, convergence_result, wav,
+                         surface="hamster", include_orbital_doppler=True):
     manifest = dict(
         timestamp=CODE_VERSION_DATE,
         git_commit=_git_commit(),
+        include_orbital_doppler=include_orbital_doppler,
         surface_source=surface,
         surface_note=(
             "HAMSTER DOY081.nc (Roccetti et al. 2024), March equinox, 0% "
@@ -1191,7 +1219,7 @@ def write_run_manifest(anchors, bounds, n_steps, dtheta_deg, convergence_result,
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def main(test_mode=False, surface="hamster", hamster_cache=None):
+def main(test_mode=False, surface="hamster", hamster_cache=None, include_orbital_doppler=True):
     os.makedirs(DATA_DIR, exist_ok=True)
 
     anchors, bounds = compute_inclination_anchors()
@@ -1291,7 +1319,7 @@ def main(test_mode=False, surface="hamster", hamster_cache=None):
                 res = process_combination(
                     h5f, i_inc, inc, obl, specmap, scalarmap, star_spec, wav,
                     theta_orb, t_center_min, n_steps, chunk_size, log_fh,
-                    ocean_mask=ocean_mask,
+                    ocean_mask=ocean_mask, include_orbital_doppler=include_orbital_doppler,
                 )
                 all_results[obl][inc] = res
 
@@ -1300,7 +1328,8 @@ def main(test_mode=False, surface="hamster", hamster_cache=None):
 
     if not test_mode:
         make_summary_plots(all_results, theta_orb, wav, anchors, bounds)
-    write_run_manifest(anchors, bounds, n_steps, dtheta_deg, convergence_summary, wav, surface=surface)
+    write_run_manifest(anchors, bounds, n_steps, dtheta_deg, convergence_summary, wav,
+                         surface=surface, include_orbital_doppler=include_orbital_doppler)
     print("\nRUN COMPLETE.", flush=True)
 
 
@@ -1321,5 +1350,13 @@ if __name__ == "__main__":
              "(currently doy081_surface_map_ydeg30.npz: ydeg=30, single fixed "
              "smoothing=0.065, 211 native wavelength channels).",
     )
+    parser.add_argument(
+        "--no-orbital-doppler", action="store_true",
+        help="Disable the orbital-motion Doppler shift (Planet.get_radial_velocity, "
+             "applied via _doppler_shift_rows) applied by default to the diffuse, "
+             "glint, and perfect-reflector flux -- matches ReflectObservation's own "
+             "include_orbital_doppler=True default.",
+    )
     args = parser.parse_args()
-    main(test_mode=args.test, surface=args.surface, hamster_cache=args.hamster_cache)
+    main(test_mode=args.test, surface=args.surface, hamster_cache=args.hamster_cache,
+         include_orbital_doppler=not args.no_orbital_doppler)
