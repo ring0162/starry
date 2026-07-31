@@ -134,7 +134,12 @@ proxb_stellar_spec = obs.resample_to_R(
 prox_Earth = Planet(
     spec_map,
     scalar_map,
-    star_spec=proxb_stellar_spec[:, 1] * 1e-7 * 100 ** 2 * 1e-6
+    # other_spec["prox_cen_muscles"] is already erg/s/cm^2/um (converted once
+    # at load time in load_other_spectra(), reflect_corrections.py); no
+    # second *100**2 Angstrom->um factor needed here (that duplication was
+    # inflating star_spec, and hence SNR, by 10,000x -- see this session's
+    # SNR investigation in proxima_phase_grid.py).
+    star_spec=proxb_stellar_spec[:, 1] * 1e-7 * 1e-6
     * proxb_stellar_spec[:, 0] / (h.value * c.value),
     phase_init=0.0,
     theta_init=90.0,
