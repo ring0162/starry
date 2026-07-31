@@ -585,6 +585,180 @@ class SpectralMap:
         print("Spectral map created. Call get_specmap() to get the full spectral map.")
         self.surface_dist = self.get_pixel_ratio(to_print=False)
         self.surface_area = self.get_areas()
+        self.ringing_check = self.check_ringing()
+
+    def check_ringing(self, tol=0.15, contrast_tol=0.5, to_print=True):
+        """
+        Check whether the current (ydeg, smoothing) combination produces
+        ringing (Gibbs overshoot/undershoot) at the sharp surface-type
+        boundaries in self.map.
+
+        This checks the *raw* SHT fit (force_psd=False) against the true
+        synthetic image, not the force_psd=True fit used for the real
+        per-wavelength maps. That's deliberate: force_psd corrects
+        overshoot/undershoot by shrinking every l>=1 coefficient by a
+        single global factor `fac`, calibrated only to bring the map's
+        single worst (most negative) point to exactly zero. By linearity,
+        every other deviation from the mean -- overshoot included -- also
+        shrinks by that same `fac`. Since `fac = amp / (amp - pi*I)` and
+        `amp` (the disk-averaged albedo) is usually well under 1, this
+        typically forces deep, uncorrelated shrinkage: the post-correction
+        map can look like it stays within bounds even when the raw fit
+        rang far past them, simply because `fac` had to crush the whole
+        map's contrast to fix one bad point elsewhere. Checking the
+        force_psd=True output for [0, 1] violations mostly checks whether
+        force_psd's algebra happens to work out favorably -- confirmed
+        empirically: a raw fit that rang up to 65% over its true max
+        (ydeg=15, sharp polar-cap boundary) was pulled back within [0, 1]
+        by force_psd shrinking the map's overall shape amplitude by more
+        than half (fac ~= 0.48). That's not "no ringing"; it's ringing
+        severe enough that correcting it silently discards over half the
+        map's true contrast. So this check reports two things: (1) the
+        raw pre-correction overshoot/undershoot, which is what actually
+        indicates whether ydeg/smoothing resolve this map's boundaries
+        adequately, and (2) `contrast_retained`, an estimate of how much
+        shape amplitude survives force_psd's correction -- low values mean
+        the real per-wavelength fits (which do use force_psd) are having
+        their contrast quietly washed out even though they'll never show
+        an out-of-bounds value.
+
+        The synthetic test image assigns each distinct surface-type ID in
+        self.map an evenly spaced value across [0, 1] (by ID, largest
+        contrast at every real boundary in the map), then fits it with
+        the same ydeg/smoothing used for the real per-wavelength fits.
+
+        Reconstruction uses `amp * pi * (P(lat, lon) @ y)`, the same
+        forward relation `starry.Map.load()` itself inverts (its `P`
+        operator already carries the reflected-light 1/pi convention
+        internally; the extra explicit `pi` here is required to recover
+        physical albedo units -- verified empirically against a known
+        uniform-albedo test map).
+
+        .. warning::
+
+            Every distinct surface-type boundary in self.map is a true
+            pixel-level (zero-width) discontinuity, so its spherical
+            harmonic fit is subject to the classic Gibbs phenomenon: for
+            an idealized step, overshoot caps out at ~9% of the jump
+            height and does NOT shrink as ydeg increases -- it only gets
+            spatially narrower. Confirmed empirically on a plain 50/50
+            continent/ocean split: overshoot stayed ~0.05-0.07 (in [0, 1]
+            synthetic units) across ydeg=10, 20, and 40, not trending
+            toward zero. `tol`/`contrast_tol` default loose enough to sit
+            above this irreducible floor, so a passing map still carries
+            some inherent boundary ringing -- that's expected and not
+            fixable by raising ydeg further. What this check is actually
+            useful for is flagging ringing *well beyond* that floor
+            (inadequate ydeg for the map's real detail, or a small sharp
+            feature evading force_psd's correction as described above).
+            Only `smoothing` (which explicitly damps high-l terms, at the
+            cost of blurring the boundary) can reduce the floor itself.
+
+        Args:
+            tol (float): Maximum allowed raw (pre-force_psd)
+                overshoot/undershoot (in the same [0, 1] units as the
+                synthetic test image) before this warns. Default 0.15,
+                set above the typical Gibbs floor (~0.05-0.09) for a
+                cleanly-resolved sharp boundary.
+            contrast_tol (float): Minimum acceptable `contrast_retained`
+                (fraction of shape amplitude force_psd leaves intact)
+                before this warns. Default 0.5, set below the typical
+                floor (~0.70-0.76) for a cleanly-resolved sharp boundary
+                (i.e. warn if force_psd would need to discard more than
+                half the map's contrast to enforce physical bounds).
+            to_print (bool): Print a pass/warn summary. Default True.
+
+        Returns:
+            dict with keys `passed`, `overshoot`, `undershoot`,
+            `boundary_overshoot`, `boundary_undershoot`,
+            `contrast_retained`.
+        """
+        ids = np.unique(self.map)
+        synthetic_vals = (
+            np.linspace(0.0, 1.0, len(ids)) if len(ids) > 1 else np.array([0.5])
+        )
+        id_to_val = dict(zip(ids, synthetic_vals))
+        true_image = np.vectorize(id_to_val.get)(self.map)
+
+        nlat, nlon = self.map.shape
+        lat = np.linspace(-90, 90, nlat) * np.pi / 180
+        lon = np.linspace(-180, 180, nlon) * np.pi / 180
+        lon_grid, lat_grid = np.meshgrid(lon, lat)
+
+        def _reconstruct(force_psd):
+            test_map = starry.Map(
+                ydeg=self.ydeg, reflected=True, roughness=self.roughness
+            )
+            test_map.load(true_image, smoothing=self.smoothing, force_psd=force_psd)
+            P = np.asarray(test_map.ops.P(lat_grid.flatten(), lon_grid.flatten()))
+            recon = np.pi * test_map.amp * (P.dot(np.asarray(test_map.y)))
+            return test_map.amp, recon.reshape(nlat, nlon)
+
+        amp_raw, recon_raw = _reconstruct(force_psd=False)
+        amp_psd, recon_psd = _reconstruct(force_psd=True)
+
+        # Pixels adjacent to a surface-type boundary: 4-connected neighbor
+        # check, with longitude wraparound (no wraparound in latitude,
+        # since the map does not wrap pole-to-pole).
+        boundary = np.zeros_like(self.map, dtype=bool)
+        boundary |= self.map != np.roll(self.map, 1, axis=1)
+        boundary |= self.map != np.roll(self.map, -1, axis=1)
+        boundary[1:, :] |= self.map[1:, :] != self.map[:-1, :]
+        boundary[:-1, :] |= self.map[:-1, :] != self.map[1:, :]
+
+        true_min, true_max = true_image.min(), true_image.max()
+        overshoot = max(0.0, recon_raw.max() - true_max)
+        undershoot = max(0.0, true_min - recon_raw.min())
+        if boundary.any():
+            boundary_overshoot = max(0.0, recon_raw[boundary].max() - true_max)
+            boundary_undershoot = max(0.0, true_min - recon_raw[boundary].min())
+        else:
+            boundary_overshoot = 0.0
+            boundary_undershoot = 0.0
+
+        # How much shape amplitude survives force_psd's correction: ratio
+        # of the corrected map's peak-to-peak spread to the raw fit's.
+        raw_spread = recon_raw.max() - recon_raw.min()
+        psd_spread = recon_psd.max() - recon_psd.min()
+        contrast_retained = 1.0 if raw_spread == 0 else psd_spread / raw_spread
+
+        passed = max(overshoot, undershoot) <= tol and contrast_retained >= contrast_tol
+
+        if to_print:
+            status = "OK" if passed else "WARNING"
+            print(
+                "[{}] Ringing check (ydeg={}, smoothing={}): raw "
+                "overshoot={:.3f}, undershoot={:.3f}; boundary "
+                "overshoot={:.3f}, undershoot={:.3f} (tol={}); "
+                "contrast_retained after force_psd={:.2f} (tol={})".format(
+                    status,
+                    self.ydeg,
+                    self.smoothing,
+                    overshoot,
+                    undershoot,
+                    boundary_overshoot,
+                    boundary_undershoot,
+                    tol,
+                    contrast_retained,
+                    contrast_tol,
+                )
+            )
+            if not passed:
+                print(
+                    "  Ringing exceeds tolerance at surface-type boundaries, "
+                    "or force_psd is discarding too much real contrast to "
+                    "enforce physical bounds -- consider increasing ydeg or "
+                    "increasing `smoothing` to suppress Gibbs oscillations."
+                )
+
+        return dict(
+            passed=passed,
+            overshoot=overshoot,
+            undershoot=undershoot,
+            boundary_overshoot=boundary_overshoot,
+            boundary_undershoot=boundary_undershoot,
+            contrast_retained=contrast_retained,
+        )
 
     def get_pixel_ratio(self, to_plot=True, to_print=True):
         ids, num = np.unique(self.map, return_counts=True)
@@ -903,6 +1077,183 @@ class SpectralMap:
         maxpix = np.max(specmap_p)
 
         return image, specmap_y, specmap_y_shift, specmap_p, minpix, maxpix, amps
+
+
+def measure_ringing(image_2d, ydeg, smoothing, roughness=0.0):
+    """
+    Fit a raw 2D albedo image (ascending lat, [-90, 90] x [-180, 180]) with
+    a `reflected=True` starry.Map at the given `ydeg`/`smoothing`, both with
+    and without `force_psd`, and measure ringing severity.
+
+    This is the same reconstruction methodology validated in
+    `SpectralMap.check_ringing()` -- `image_reconstructed = amp * pi *
+    (P(lat, lon) @ y)` -- generalized to operate directly on any 2D array
+    (not just the synthetic per-surface-type test image `check_ringing()`
+    builds internally), so it can be used on real continuous data (e.g. a
+    binned hyperspectral reflectance map) rather than only a discrete
+    surface-type classification.
+
+    Returns a dict: `overshoot`/`undershoot` (raw, pre-force_psd, relative
+    to the image's own true min/max), `contrast_retained` (post/pre
+    force_psd peak-to-peak spread ratio), `recon_raw`/`recon_psd` (the two
+    reconstructed images), and `amp_raw`/`amp_psd` (always equal --
+    force_psd never touches the l=0 term, only shape terms).
+    """
+    nlat, nlon = image_2d.shape
+    lat_rad = np.linspace(-90, 90, nlat) * np.pi / 180
+    lon_rad = np.linspace(-180, 180, nlon) * np.pi / 180
+    lon_grid, lat_grid = np.meshgrid(lon_rad, lat_rad)
+
+    def _fit(force_psd):
+        m = starry.Map(ydeg=ydeg, reflected=True, roughness=roughness)
+        m.load(image_2d, smoothing=smoothing, force_psd=force_psd)
+        P = np.asarray(m.ops.P(lat_grid.flatten(), lon_grid.flatten()))
+        recon = np.pi * m.amp * (P.dot(np.asarray(m.y)))
+        return m.amp, recon.reshape(nlat, nlon)
+
+    amp_raw, recon_raw = _fit(force_psd=False)
+    amp_psd, recon_psd = _fit(force_psd=True)
+
+    true_min, true_max = float(np.nanmin(image_2d)), float(np.nanmax(image_2d))
+    overshoot = max(0.0, float(recon_raw.max()) - true_max)
+    undershoot = max(0.0, true_min - float(recon_raw.min()))
+    raw_spread = float(recon_raw.max() - recon_raw.min())
+    psd_spread = float(recon_psd.max() - recon_psd.min())
+    contrast_retained = 1.0 if raw_spread == 0 else psd_spread / raw_spread
+
+    return dict(
+        overshoot=overshoot, undershoot=undershoot, contrast_retained=contrast_retained,
+        recon_raw=recon_raw, recon_psd=recon_psd, amp_raw=amp_raw, amp_psd=amp_psd,
+        true_min=true_min, true_max=true_max,
+    )
+
+
+def find_minimal_smoothing(image_2d, ydeg, roughness=0.0, smoothing_max=1.0,
+                             smoothing_tol=0.005, ringing_tol=1e-4, n_coarse=25,
+                             refine_lo_frac=0.7, refine_hi_frac=1.5, n_refine=14,
+                             verbose=True):
+    """
+    Find the `smoothing` value (for `starry.Map.load()`) that maximizes
+    real, retained contrast after `force_psd` for the given 2D albedo
+    image at the given `ydeg`.
+
+    Motivation: `force_psd=True` corrects ringing by shrinking every l>=1
+    coefficient by a single global factor, calibrated only to zero out the
+    map's single worst point -- this collapses real contrast everywhere,
+    not just near the offending boundary (see `SpectralMap.check_ringing`'s
+    docstring). Empirically (tested against real HAMSTER hyperspectral
+    Earth albedo data), the amount of contrast force_psd discards is
+    minimized right around the smallest `smoothing` that makes force_psd's
+    correction a no-op in the first place: less smoothing lets force_psd
+    kick in and collapse contrast; too much smoothing just blurs away real
+    signal for no additional ringing benefit, since past the ringing-free
+    point `contrast_retained` saturates at a trivial 1.0 (force_psd has
+    nothing left to correct) while the *absolute* reconstructed
+    peak-to-peak spread keeps declining anyway.
+
+    The true contrast-maximizing point sits very close to where ringing
+    first hits zero, but not necessarily exactly there -- a first version
+    of this search that only scanned *past* the ringing-free threshold
+    found a peak just past it, but a finer scan straddling both sides
+    (this version) found the true peak sitting at or just *before* the
+    threshold, with monotonically declining contrast on the far side --
+    i.e. the naive "smallest smoothing where ringing vanishes" estimate
+    was already close, and can undershoot the true optimum by a percent
+    or two, not the ~5% the first, one-sided version of this search
+    assumed. So this is a three-stage search: (1) a coarse scan from 0 to
+    `smoothing_max` to bracket where raw ringing first vanishes, (2)
+    bisection within that bracket to locate the ringing-free threshold to
+    `smoothing_tol`, (3) a fine grid search straddling that threshold,
+    over [threshold * refine_lo_frac, threshold * refine_hi_frac] --
+    covering both the "force_psd mildly still active" side and the
+    "force_psd fully inactive" side -- that directly maximizes the
+    reconstructed peak-to-peak spread (`recon_psd.max() - recon_psd.min()`),
+    rather than assuming the ringing-free threshold itself is optimal.
+
+    Assumes ringing severity decreases monotonically with `smoothing` --
+    true in every case tested so far, but not proven in general.
+
+    Returns a dict: `smoothing` (the contrast-maximizing value found),
+    `smoothing_ringing_free` (the threshold from stage 2, for reference),
+    `sweep` (list of dicts, one per tested smoothing value: overshoot,
+    undershoot, contrast_retained, recon_psd_min/max, spread), and
+    `converged` (bool -- False if ringing never vanished within
+    `smoothing_max`, in which case `smoothing_max` is returned as-is with
+    no refinement stage).
+    """
+    def _row(s, r):
+        spread = float(r["recon_psd"].max() - r["recon_psd"].min())
+        return dict(
+            smoothing=s, overshoot=r["overshoot"], undershoot=r["undershoot"],
+            contrast_retained=r["contrast_retained"],
+            recon_psd_min=float(r["recon_psd"].min()), recon_psd_max=float(r["recon_psd"].max()),
+            spread=spread,
+        )
+
+    coarse_vals = np.linspace(0.0, smoothing_max, n_coarse)
+    sweep = []
+    bracket = None
+    prev_s = 0.0
+    for s in coarse_vals:
+        r = measure_ringing(image_2d, ydeg, s, roughness=roughness)
+        sweep.append(_row(s, r))
+        if verbose:
+            print(f"  [coarse] smoothing={s:.4f}: overshoot={r['overshoot']:.5f} "
+                  f"undershoot={r['undershoot']:.5f} "
+                  f"contrast_retained={r['contrast_retained']:.3f}", flush=True)
+        if max(r["overshoot"], r["undershoot"]) <= ringing_tol:
+            bracket = (prev_s, s)
+            break
+        prev_s = s
+
+    if bracket is None:
+        if verbose:
+            print(f"  WARNING: ringing did not vanish within smoothing_max="
+                  f"{smoothing_max}; returning smoothing_max as a fallback.", flush=True)
+        return dict(smoothing=smoothing_max, smoothing_ringing_free=None,
+                     sweep=sweep, converged=False)
+
+    lo, hi = bracket
+    while hi - lo > smoothing_tol:
+        mid = 0.5 * (lo + hi)
+        r = measure_ringing(image_2d, ydeg, mid, roughness=roughness)
+        sweep.append(_row(mid, r))
+        ringing = max(r["overshoot"], r["undershoot"])
+        if verbose:
+            print(f"  [bisect] smoothing={mid:.4f}: ringing={ringing:.5f}", flush=True)
+        if ringing <= ringing_tol:
+            hi = mid
+        else:
+            lo = mid
+
+    ringing_free_smoothing = hi
+    refine_lo = ringing_free_smoothing * refine_lo_frac
+    refine_hi = ringing_free_smoothing * refine_hi_frac
+    if verbose:
+        print(f"  Ringing-free threshold = {ringing_free_smoothing:.4f}; "
+              f"refining for max contrast over [{refine_lo:.4f}, {refine_hi:.4f}] "
+              f"(straddling the threshold)...", flush=True)
+
+    refine_vals = np.linspace(refine_lo, refine_hi, n_refine)
+    refine_rows = []
+    for s in refine_vals:
+        r = measure_ringing(image_2d, ydeg, s, roughness=roughness)
+        row = _row(s, r)
+        sweep.append(row)
+        refine_rows.append(row)
+        if verbose:
+            print(f"  [refine] smoothing={s:.4f}: spread={row['spread']:.4f} "
+                  f"(recon_psd max={row['recon_psd_max']:.4f})", flush=True)
+
+    best = max(refine_rows, key=lambda row: row["spread"])
+    if verbose:
+        print(f"  Found contrast-maximizing smoothing = {best['smoothing']:.4f} "
+              f"(recon_psd max={best['recon_psd_max']:.4f})", flush=True)
+
+    return dict(
+        smoothing=best["smoothing"], smoothing_ringing_free=ringing_free_smoothing,
+        sweep=sorted(sweep, key=lambda row: row["smoothing"]), converged=True,
+    )
 
 
 def _bilinear_sample(image, x, y):
@@ -1846,10 +2197,19 @@ class ReflectObservation:
         """Object photon count per resolution element in the exposure."""
         if flux is None:
             flux, _, _, _, _, _ = self.integrate_over_texp()
+        # `flux` is a flux DENSITY (photons/cm^2/um, already integrated over
+        # the exposure time by the caller). A resolution element spans
+        # delta_lambda = wav/rpow (the standard R=lambda/delta_lambda
+        # definition), so converting to a photon COUNT needs *wav* in
+        # addition to */rpow* -- the missing `* self.wav` here was a
+        # dimensional bug (`nobj` was left with residual per-um units
+        # instead of being a pure count), found while investigating
+        # unrealistically high SNR this session.
         return (
             self.telescope.slit_eff_interp(self.wav)
             * self.total_eff()
             * self.telescope.telescope_area()
+            * self.wav
             / self.rpow
             * flux
         )
