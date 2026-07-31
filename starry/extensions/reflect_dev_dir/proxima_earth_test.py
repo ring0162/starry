@@ -27,12 +27,15 @@ works as designed.
 import os
 import sys
 
-# Ensure the worktree's copy of starry (with this session's changes) is
+OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+# Ensure this checkout's copy of starry (with this session's changes) is
 # imported, not whatever editable-installed copy sys.path would otherwise
-# resolve first.
-sys.path.insert(
-    0, "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike"
-)
+# resolve first. reflect_dev_dir is starry/extensions/reflect_dev_dir --
+# three levels below the repo root. Computed from __file__ (not hardcoded)
+# so this works from any checkout/worktree, not just the one this was
+# written in.
+_REPO_ROOT = os.path.abspath(os.path.join(OUT_DIR, "..", "..", ".."))
+sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 
@@ -57,8 +60,6 @@ from starry.extensions.reflect_dev_dir.reflect_corrections import (
     build_continent_spectra,
 )
 
-OUT_DIR = "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/extensions/reflect_dev_dir"
-
 # ---------------------------------------------------------------------------
 # Cells 2/4/5: load surface + stellar spectra, build the "no vegetation"
 # continent composite and coastal spectrum (matches reflect.ipynb exactly;
@@ -79,9 +80,7 @@ coast = spectres(
 # ---------------------------------------------------------------------------
 # Cell 14: build the Earth-like SpectralMap.
 # ---------------------------------------------------------------------------
-image0 = plt.imread(
-    "/Users/andrew/starry_refl_dev/starry/starry/img/earth.png"
-)
+image0 = plt.imread(os.path.join(_REPO_ROOT, "starry", "img", "earth.png"))
 
 R = 50
 wav_min = 0.41

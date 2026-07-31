@@ -42,9 +42,12 @@ import os
 import sys
 import time
 
-sys.path.insert(
-    0, "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike"
-)
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+# reflect_dev_dir is starry/extensions/reflect_dev_dir -- three levels below
+# the repo root that needs to be on sys.path for `starry.extensions...`
+# imports to resolve. Computed from __file__ (not hardcoded) so this works
+# from any checkout/worktree, not just the one this was written in.
+sys.path.insert(0, os.path.abspath(os.path.join(_THIS_DIR, "..", "..", "..")))
 
 import matplotlib
 
@@ -59,7 +62,7 @@ import starry
 starry.config.lazy = False
 starry.config.quiet = True
 
-OUT_DIR = "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/extensions/reflect_dev_dir"
+OUT_DIR = _THIS_DIR
 DATA_DIR = os.path.join(OUT_DIR, "hamster_ringing_test_output")
 
 # Arbitrary, representative day -- HAMSTER data exists per-DOY; any single

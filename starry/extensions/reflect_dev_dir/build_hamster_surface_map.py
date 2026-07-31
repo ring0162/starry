@@ -42,13 +42,14 @@ import os
 import sys
 import subprocess
 
-sys.path.insert(
-    0, "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike"
-)
+OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+# reflect_dev_dir is starry/extensions/reflect_dev_dir -- three levels below
+# the repo root that needs to be on sys.path for `starry.extensions...`
+# imports to resolve. Computed from __file__ (not hardcoded) so this works
+# from any checkout/worktree, not just the one this was written in.
+sys.path.insert(0, os.path.abspath(os.path.join(OUT_DIR, "..", "..", "..")))
 
 import numpy as np
-
-OUT_DIR = "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/extensions/reflect_dev_dir"
 OUTPUT_SUBDIR = os.path.join(OUT_DIR, "hamster_ringing_test_output")
 CUBE_CACHE = os.path.join(OUTPUT_SUBDIR, "doy081_binned_cube.npz")
 MAP_CACHE = os.path.join(OUTPUT_SUBDIR, "doy081_surface_map.npz")

@@ -43,9 +43,13 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(
-    0, "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike"
-)
+OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+# reflect_dev_dir is starry/extensions/reflect_dev_dir -- three levels below
+# the repo root that needs to be on sys.path for `starry.extensions...`
+# imports to resolve. Computed from __file__ (not hardcoded) so this works
+# from any checkout/worktree, not just the one this was written in.
+_REPO_ROOT = os.path.abspath(os.path.join(OUT_DIR, "..", "..", ".."))
+sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 
@@ -72,7 +76,6 @@ from starry.extensions.reflect_dev_dir.reflect_corrections import (
     _doppler_shift_rows,
 )
 
-OUT_DIR = "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/extensions/reflect_dev_dir"
 DATA_DIR = os.path.join(OUT_DIR, "proxima_phase_grid_output")
 SLIT_EFF_DIR = os.path.join(OUT_DIR, "input_spectra/ANDES_slitefficiency_tables")
 
@@ -649,7 +652,7 @@ def _git_commit():
     try:
         return subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
-            cwd="/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike",
+            cwd=_REPO_ROOT,
             stderr=subprocess.DEVNULL,
         ).decode().strip()
     except Exception:
@@ -719,9 +722,7 @@ def build_earth_specmap_and_stellar_spectrum():
         fill=regions["coast"][:, 1][0],
     )
 
-    image0 = plt.imread(os.path.join(
-        "/Users/andrew/starry_refl_dev/starry/.claude/worktrees/crazy-pike/starry/img/earth.png"
-    ))
+    image0 = plt.imread(os.path.join(_REPO_ROOT, "starry", "img", "earth.png"))
 
     wav = obs.wav_grid_from_R(WAV_R, WAV_MIN_UM, WAV_MAX_UM)
 
