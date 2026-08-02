@@ -77,9 +77,10 @@ from starry.extensions.reflect_dev_dir.proxima_phase_grid import (
     P_ORB_DAYS, SEMI_A_AU, DIST_PC, RSTAR_RSUN, MSINI_MEARTH, M_MAX_MEARTH,
     D_TELESCOPE_M, IWA_TEST_WAV_NM, AU_KM, RSUN_KM,
     OBLIQUITIES_DEG, CADENCE_MIN, OVERSAMPLE_N, OVERSAMPLE_ORDER,
+    CONVERGENCE_VARIANCE_THRESHOLD,
     compute_inclination_anchors, compute_chunk, oversample_stencil,
     build_noise_context, compute_snr, resolution_element_rpow,
-    build_hamster_specmap_and_stellar_spectrum,
+    build_hamster_specmap_and_stellar_spectrum, harmonic_decomposition,
     _git_commit,
 )
 
@@ -699,6 +700,31 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
 
     f.create_dataset("visible_fraction", shape=(n_inc, n_phases), maxshape=(n_inc, n_phases), dtype="f8")
 
+    f.attrs["harmonic_decomposition_note"] = (
+        "DFT of the co-added signal vs. theta_rot0 (the starting-rotational- "
+        "phase grid, which is periodic over 0-360 deg -- see harmonic_decomposition() "
+        "in proxima_phase_grid.py, reused unchanged here). power_spectrum has "
+        "n_phases//2+1 frequency bins; retained_harmonic_count is the number of "
+        "harmonics needed to capture CONVERGENCE_VARIANCE_THRESHOLD of the AC "
+        "power. NOTE: n_phases differs hugely by rotation_mode (72 for "
+        "tidally_locked vs 8 for sidereal_24h), so raw retained-harmonic counts "
+        "are NOT directly comparable across rotation modes or against the "
+        "orbital-phase grid's 1074-point theta_orb decomposition -- see "
+        "harmonic_diagnostics.py, which also reports a Nyquist-normalized "
+        "fraction for cross-grid comparison."
+    )
+    nfreq = n_phases // 2 + 1
+    for variant in ["glint_off", "glint_on"]:
+        hgrp = f.create_group(f"harmonic_decomposition_{variant}")
+        hgrp.create_dataset(
+            "power_spectrum", shape=(n_inc, nfreq, nwav),
+            maxshape=(n_inc, nfreq, nwav), dtype="f8", **comp_kwargs,
+        )
+        hgrp.create_dataset(
+            "retained_harmonic_count", shape=(n_inc, nwav), maxshape=(n_inc, nwav), dtype="i8"
+        )
+        hgrp.attrs["variance_threshold"] = CONVERGENCE_VARIANCE_THRESHOLD
+
     grid = f.create_group("grid")
     for name in ["theta_rot_deg", "alpha_deg", "rho_mas"]:
         grid.create_dataset(
@@ -814,6 +840,14 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
         reflectance_off = np.where(perfect_full > 0, full_glint_off / perfect_full[None, :], np.nan)
         reflectance_on = np.where(perfect_full > 0, full_glint_on / perfect_full[None, :], np.nan)
 
+    # Harmonic/Fourier decomposition (spec section 7), reusing
+    # proxima_phase_grid.py's harmonic_decomposition() unchanged -- it only
+    # needs a (n_periodic_points, nwav) array, and theta_rot0 is just as
+    # periodic (0-360 deg) as theta_orb is for the orbital-phase grid, so
+    # the same DFT-vs-periodic-grid-variable logic applies directly here.
+    harm_off = harmonic_decomposition(full_glint_off)
+    harm_on = harmonic_decomposition(full_glint_on)
+
     h5f["inclination_deg"][i_inc] = inclination_deg
     h5f["spectra_glint_off/full"][i_inc] = full_glint_off
     h5f["spectra_glint_off/visible_only"][i_inc] = vis_glint_off
@@ -831,6 +865,10 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
     h5f["grid/alpha_deg"][i_inc] = alpha_grid
     h5f["grid/rho_mas"][i_inc] = rho_grid
     h5f["grid/iwa_visible"][i_inc] = iwa_grid.astype("i1")
+    h5f["harmonic_decomposition_glint_off/power_spectrum"][i_inc] = harm_off["power"]
+    h5f["harmonic_decomposition_glint_off/retained_harmonic_count"][i_inc] = harm_off["retained_harmonics"]
+    h5f["harmonic_decomposition_glint_on/power_spectrum"][i_inc] = harm_on["power"]
+    h5f["harmonic_decomposition_glint_on/retained_harmonic_count"][i_inc] = harm_on["retained_harmonics"]
     h5f.flush()
 
     inc_tag = f"i{inclination_deg:.1f}"
@@ -852,6 +890,7 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
         snr_glint_on=snr_on, snr_glint_off=snr_off,
         perfect_full=perfect_full,
         reflectance_glint_off=reflectance_off, reflectance_glint_on=reflectance_on,
+        harmonic=harm_on, harmonic_glint_off=harm_off,
     )
 
 
@@ -980,6 +1019,21 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
         theta_rot0_arr, sweep_deg, rotation_mode,
         os.path.join(DATA_DIR, f"summary_rot_coverage_{rotation_mode}.png"),
     )
+
+    # Harmonic/Fourier decomposition diagnostics (spec section 7) -- shared
+    # with proxima_phase_grid.py via harmonic_diagnostics.py, so there's
+    # one implementation of these plots regardless of which grid script
+    # produced the data (the DFT is over theta_rot0 here instead of
+    # theta_orb, but harmonic_decomposition() itself doesn't care which
+    # periodic variable it's given).
+    from starry.extensions.reflect_dev_dir.harmonic_diagnostics import (
+        harmonic_data_from_live_results, plot_harmonic_diagnostics,
+    )
+    for variant in ["glint_on", "glint_off"]:
+        harm_data = harmonic_data_from_live_results(
+            all_results, wav, source="rotational", rotation_mode=rotation_mode, variant=variant,
+        )
+        plot_harmonic_diagnostics(harm_data, out_dir=DATA_DIR)
 
 
 def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,

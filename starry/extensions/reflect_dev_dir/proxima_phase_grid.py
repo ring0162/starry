@@ -1116,23 +1116,19 @@ def make_summary_plots(all_results, theta_orb, wav, anchors, bounds):
 
     obliquities = sorted(all_results.keys())
     inclinations = sorted(next(iter(all_results.values())).keys())
-    heat = np.zeros((len(inclinations), len(obliquities)))
-    for j, obl in enumerate(obliquities):
-        for i, inc in enumerate(inclinations):
-            heat[i, j] = np.median(all_results[obl][inc]["harmonic"]["retained_harmonics"])
-    fig, ax = plt.subplots(figsize=(6, 5))
-    im = ax.imshow(heat, aspect="auto", origin="lower")
-    ax.set_xticks(range(len(obliquities)))
-    ax.set_xticklabels([f"{o}" for o in obliquities])
-    ax.set_yticks(range(len(inclinations)))
-    ax.set_yticklabels([f"{i:.1f}" for i in inclinations])
-    ax.set_xlabel("Obliquity (deg)")
-    ax.set_ylabel("Inclination (deg)")
-    ax.set_title("Median retained-harmonic count")
-    plt.colorbar(im, ax=ax)
-    fig.tight_layout()
-    fig.savefig(os.path.join(DATA_DIR, "summary_harmonic_heatmap.png"), dpi=120)
-    plt.close(fig)
+
+    # Harmonic/Fourier decomposition diagnostics (spec section 7) -- shared
+    # with proxima_rotational_phase_grid.py via harmonic_diagnostics.py, so
+    # there's one implementation of these plots regardless of which grid
+    # script produced the data.
+    from starry.extensions.reflect_dev_dir.harmonic_diagnostics import (
+        harmonic_data_from_live_results, plot_harmonic_diagnostics,
+    )
+    for variant in ["glint_on", "glint_off"]:
+        harm_data = harmonic_data_from_live_results(
+            all_results, wav, source="orbital", variant=variant,
+        )
+        plot_harmonic_diagnostics(harm_data, out_dir=DATA_DIR)
 
     obl0 = obliquities[0]
     fig, axs = plt.subplots(len(inclinations), 1, figsize=(9, 3 * len(inclinations)), sharex=True)
