@@ -430,7 +430,7 @@ def plot_surface_snapshots(planet, theta_rot0_arr, sweep_deg, rotation_mode, obl
     plt.close(fig)
 
 
-def compute_glint_patch_latlon(planet, theta_deg, xs, ys, zs, lat0_ortho, lon0_ortho):
+def compute_glint_patch_latlon(planet, theta_deg, xs, ys, zs, lat0_ortho, lon0_ortho, grid_n=None):
     """
     Body-frame (lat, lon, weight) of the Cox-Munk tangent-plane quadrature
     patch contributing to specular glint at one time (theta, xs, ys, zs),
@@ -442,6 +442,18 @@ def compute_glint_patch_latlon(planet, theta_deg, xs, ys, zs, lat0_ortho, lon0_o
     that method is vectorized over many times/wavelengths and returns only
     the integrated flux, not the patch geometry itself. Keep in sync with
     `specular_flux()` if its glint model ever changes.
+
+    `grid_n` overrides `planet.glint_grid_n` for the tangent-plane quadrature
+    grid resolution. Defaults to `planet.glint_grid_n` (the same coarse grid
+    -- e.g. 11x11 -- used for the actual flux integral) so this function's
+    return value is faithful to the real computation by default. Callers that
+    only want a smooth-looking VISUALIZATION of the weight field (not a
+    faithful reproduction of the integration nodes) can pass a much finer
+    `grid_n` (e.g. 51) -- purely a plotting resolution increase, since this
+    function only evaluates the already-cheap analytic Cox-Munk formula and
+    bilinear-samples an already-rendered image; it does not call starry's
+    `render()` per-point, so raising `grid_n` doesn't add expensive starry
+    calls, just more numpy array elements.
 
     Sky (lx, ly) -> body (lat, lon) uses the same theta=0 reference grid as
     `Map.get_latlon_grid(projection="ortho")` (passed in as `lat0_ortho`/
@@ -484,7 +496,7 @@ def compute_glint_patch_latlon(planet, theta_deg, xs, ys, zs, lat0_ortho, lon0_o
     e1 /= np.linalg.norm(e1)
     e2 = np.cross(hvec, e1)
 
-    n_grid = planet.glint_grid_n
+    n_grid = planet.glint_grid_n if grid_n is None else grid_n
     w = planet.glint_grid_width
     offsets = np.linspace(-w, w, n_grid) * planet.glint_sigma
     ga, gb = np.meshgrid(offsets, offsets, indexing="ij")
@@ -515,22 +527,59 @@ def compute_glint_patch_latlon(planet, theta_deg, xs, ys, zs, lat0_ortho, lon0_o
     lon0_filled = np.nan_to_num(lon0_ortho, nan=1e4)
     lat_pts = _bilinear_sample(lat0_filled, lx, ly)
     lon0_pts = _bilinear_sample(lon0_filled, lx, ly)
-    off_disk = (np.abs(lat_pts) > 999) | (np.abs(lon0_pts) > 999)
+    # Off-disk detection can't just threshold the blended lat/lon magnitude: near the
+    # limb, bilinear interpolation mixes a valid neighbor with the off-disk sentinel
+    # (1e4), and that blend can land anywhere between the real value and the sentinel
+    # -- e.g. a genuine lat=-70 blended with the sentinel can come out as lat=880,
+    # which is unphysical but still under a magnitude threshold like >999. Instead,
+    # bilinear-sample a binary on-disk mask: any point whose interpolation kernel
+    # touches even one off-disk neighbor is unreliable and must be dropped.
+    on_disk_mask = (~np.isnan(lat0_ortho)).astype(float)
+    on_disk_frac = _bilinear_sample(on_disk_mask, lx, ly)
+    off_disk = on_disk_frac < 1.0 - 1e-9
     lon_pts = ((lon0_pts - theta_deg + 180.0) % 360.0) - 180.0
     weight = np.where(off_disk, 0.0, weight)
 
     return dict(lat=lat_pts, lon=lon_pts, weight=weight, ocean_frac=ocean_frac, hx=hx, hy=hy)
 
 
+GLINT_PLOT_GRID_N = 51  # visualization-only quadrature resolution (vs. planet.glint_grid_n=11
+                        # used for the real flux integral) -- see compute_glint_patch_latlon's
+                        # `grid_n` docstring. Purely a plotting-density increase, doesn't touch
+                        # the actual integration grid or the flux computation.
+
+
 def plot_glint_region_snapshots(planet, theta_rot0_arr, sweep_deg, rotation_mode, obliquity_deg,
-                                   inclination_deg, save_path, res_map=201, res_latlon=201):
+                                   inclination_deg, save_path, res_map=201, res_latlon=201,
+                                   grid_n=GLINT_PLOT_GRID_N):
     """
-    Region of the surface map contributing to specular glint (the Cox-Munk
-    quadrature patch around the specular point, see
-    `compute_glint_patch_latlon`), overlaid on a rectangular (equirectangular
+    Region of the surface map TRULY contributing to specular glint flux --
+    i.e. `weight * ocean_frac` (the Cox-Munk geometric weight, masked by the
+    same rendered/bilinear-sampled ocean fraction `Planet.specular_flux()`
+    itself uses -- not just the geometric weight alone, which is nonzero
+    over land too since land/ocean only enters the real flux integral as a
+    multiplicative mask). Overlaid on a rectangular (equirectangular
     lat/lon) projection of the ocean mask, at the time center of each
     simulated observation. Same evenly-spaced-phase / single-file limit as
     `plot_surface_snapshots`.
+
+    Rendered as a dense, color-mapped point cloud (`grid_n` x `grid_n`,
+    default 51x51 -- much finer than the 11x11 grid `specular_flux()` uses
+    for the actual flux integral) rather than the coarse 11x11 grid sized by
+    weight alone: at 11x11 (121 points), only a handful of points end up
+    large enough to be visible at all (most of the Cox-Munk weight is
+    concentrated near the peak), so the plot read as a sparse scatter of
+    disconnected dots rather than the smooth radial falloff the underlying
+    Cox-Munk P(theta_n) actually has. Increasing the point density (cheap --
+    this only evaluates the analytic Cox-Munk formula and bilinear-samples
+    an already-rendered image per point, no extra starry render calls) and
+    encoding intensity as color instead of marker size gives a visually
+    continuous gradient while still being a faithful, densely-sampled
+    evaluation of the same `weight * ocean_frac` field that determines the
+    real flux -- so a genuinely land-masked-to-near-zero patch now reads as
+    faded/absent, and any residual color over nominal land is a real,
+    accurately-plotted (if small) feature of the ocean mask's spherical-
+    harmonic fit, not an artifact of this plot.
     """
     ocean_map = getattr(planet, "_ocean_mask_map", None)
     if ocean_map is None:
@@ -546,33 +595,49 @@ def plot_glint_region_snapshots(planet, theta_rot0_arr, sweep_deg, rotation_mode
     x0, y0, z0, _ = planet.get_system_positions(np.array([0.0]))
     lat0_ortho, lon0_ortho = ocean_map.get_latlon_grid(res=res_latlon, projection="ortho")
 
-    for ax, ip in zip(axs, idx):
+    vmax = 0.0
+    patches = []
+    for ip in idx:
         theta_rot0 = theta_rot0_arr[ip]
         theta_mid = theta_rot0 + sweep_deg / 2.0
+        patch = compute_glint_patch_latlon(
+            planet, theta_mid, x0[0], y0[0], z0[0], lat0_ortho, lon0_ortho, grid_n=grid_n,
+        )
+        contrib = None
+        if patch is not None:
+            contrib = patch["weight"] * patch["ocean_frac"]
+            vmax = max(vmax, np.max(contrib))
+        patches.append((theta_rot0, theta_mid, patch, contrib))
 
+    for ax, (theta_rot0, theta_mid, patch, contrib) in zip(axs, patches):
         rect_img = np.asarray(ocean_map.render(res=res_map, projection="rect", theta=theta_mid))
         ax.imshow(rect_img, extent=(-180, 180, -90, 90), origin="lower", cmap="Blues",
                   vmin=0, vmax=1, aspect="auto")
 
-        patch = compute_glint_patch_latlon(
-            planet, theta_mid, x0[0], y0[0], z0[0], lat0_ortho, lon0_ortho,
-        )
-        if patch is not None:
-            contrib = patch["weight"] * patch["ocean_frac"]
-            if np.max(contrib) > 0:
-                sizes = 10.0 * contrib / np.max(contrib)
-                ax.scatter(patch["lon"], patch["lat"], s=sizes, c="red", alpha=0.6, linewidths=0)
+        if patch is not None and vmax > 0:
+            # Drop points contributing negligibly (<0.5% of the brightest point across all
+            # panels) so the plot isn't cluttered with technically-nonzero-but-meaningless
+            # dots -- this only hides points that wouldn't be visible anyway.
+            visible = contrib > 5e-3 * vmax
+            if np.any(visible):
+                ax.scatter(
+                    patch["lon"][visible], patch["lat"][visible], c=contrib[visible],
+                    cmap="Reds", vmin=0, vmax=vmax, s=6.0, alpha=0.85, linewidths=0,
+                )
 
         ax.set_title(f"{theta_rot0:.0f} deg", fontsize=7)
         ax.set_xticks([])
         ax.set_yticks([])
 
     fig.suptitle(
-        f"Glint-contributing region (rect projection, red=weighted patch)\n{rotation_mode}, "
+        f"Glint-contributing region (rect projection, color=weight*ocean_frac)\n{rotation_mode}, "
         f"obliquity={obliquity_deg} deg, inclination={inclination_deg:.1f} deg",
         fontsize=9,
     )
-    fig.tight_layout()
+    if vmax > 0:
+        sm = plt.cm.ScalarMappable(cmap="Reds", norm=plt.Normalize(vmin=0, vmax=vmax))
+        fig.colorbar(sm, ax=axs, orientation="horizontal", fraction=0.06, pad=0.15,
+                     label="weight * ocean_frac")
     fig.savefig(save_path, dpi=130)
     plt.close(fig)
 
