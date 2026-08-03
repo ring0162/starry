@@ -5,11 +5,13 @@ Compares a single 10-hour observing run's reflected spectrum (co-adding all
 15-minute, 1-minute-oversampled exposures taken during the run) across a
 grid of different STARTING planet rotational phases, at fixed orbital
 position: each run is timed so the planet is at quadrature (phase angle
-alpha = arccos(z/r) = 90 deg) at mid-run, 5 hours in. Run twice, under two
-rotation-period assumptions -- tidally locked (prot=porb) and a 24-hour
-sidereal rotation -- over the same coarse obliquity/inclination grid and
-the same HAMSTER DOY081 (Roccetti et al. 2024) Earth surface map as
-`proxima_phase_grid.py`.
+alpha = arccos(z/r) = 90 deg) at mid-run, 5 hours in. Run under any of
+three rotation-period assumptions -- tidally locked (prot=porb), a 3:2
+spin-orbit resonance (prot=(2/3)*porb, as observed for Mercury -- the
+planet completes 3 rotations for every 2 orbits, so it rotates faster than
+it orbits without being synchronous), and a 24-hour sidereal rotation --
+over the same coarse obliquity/inclination grid and the same HAMSTER
+DOY081 (Roccetti et al. 2024) Earth surface map as `proxima_phase_grid.py`.
 
 Design principle (same as proxima_phase_grid.py): reuse starry's own
 orbital/rotational geometry and this repo's own already-vetted primitives
@@ -28,16 +30,29 @@ Key physical facts this script relies on:
   inclination and reused across every obliquity and rotation-mode
   combination at that inclination.
 - `prot` and `porb` are independent `Planet` constructor parameters, so
-  switching from tidally-locked to a 24-hour rotation is a single `prot`
-  change; no orbital-geometry code differs between the two modes.
+  switching between rotation-period assumptions is a single `prot` change;
+  no orbital-geometry code differs between modes.
 - A single run's sub-observer-longitude sweep width is
   360*(run_duration_hr/24)/prot_days, entirely independent of orbital
   motion. Starting rotational phases are spaced at less than this sweep
   width (default 50% overlap) so consecutive runs' surface coverage
   overlaps and the full 360 deg of longitude is covered without gaps.
+- Non-synchronous spin-orbit resonances like 3:2 are a purely eccentric-
+  orbit phenomenon (see e.g. Goldreich & Peale 1966): for a circular orbit
+  the tidal torque has only one stable equilibrium, exact 1:1 (synchronous)
+  rotation, since the orbital angular velocity never varies. An eccentric
+  orbit's angular velocity is highest at periapsis (Kepler's second law),
+  and tidal coupling is strongest there too, so a spin rate that is fast
+  enough to match the *periapsis* angular velocity -- rather than the mean
+  motion -- can also be a stable equilibrium. This script sets e=0
+  elsewhere (see SEMI_A_AU/build_planet_for_run), so the 3:2 mode here is
+  a kinematic "what if" (fixing prot=(2/3)*porb by hand, matching Mercury's
+  actual ratio) rather than a self-consistently tidally-evolved state for
+  this system.
 
 Usage:
     python proxima_rotational_phase_grid.py --rotation-mode tidally_locked
+    python proxima_rotational_phase_grid.py --rotation-mode resonant_3_2
     python proxima_rotational_phase_grid.py --rotation-mode sidereal_24h
     python proxima_rotational_phase_grid.py --test --rotation-mode tidally_locked  # smoke test
 """
@@ -93,18 +108,25 @@ RUN_DURATION_HR = 10.0
 N_EXP_PER_RUN = int(round(RUN_DURATION_HR * 60.0 / CADENCE_MIN))  # 40
 
 ROTATION_MODES = {
-    "tidally_locked": P_ORB_DAYS,  # prot = porb = 11.18465 days
-    "sidereal_24h": 1.0,           # prot = 1 day, independent of porb
+    "tidally_locked": P_ORB_DAYS,          # prot = porb = 11.18465 days
+    "resonant_3_2": (2.0 / 3.0) * P_ORB_DAYS,  # 3:2 spin-orbit resonance (as
+                                             # for Mercury): 3 rotations per
+                                             # 2 orbits, prot = (2/3)*porb =
+                                             # 7.4564 days -- faster than the
+                                             # orbit but not synchronous.
+    "sidereal_24h": 1.0,                    # prot = 1 day, independent of porb
 }
 
 OVERLAP_FRACTION = 0.5  # fallback: consecutive starting-phase run windows
                          # overlap by this fraction of a single run's
                          # rotational sweep, if no explicit step is given.
 STEP_DEG_BY_MODE = {
-    "tidally_locked": 5.0,   # -> 72 starting phases (sweep=13.41 deg/run,
-                              #    so still >60% overlap between neighbors)
-    "sidereal_24h": 45.0,     # -> 8 starting phases (sweep=150 deg/run,
-                              #    still 70% overlap between neighbors)
+    "tidally_locked": 5.0,    # -> 72 starting phases (sweep=13.41 deg/run,
+                               #    so still >60% overlap between neighbors)
+    "resonant_3_2": 8.0,       # -> 45 starting phases (sweep=20.12 deg/run,
+                               #    ~60% overlap between neighbors)
+    "sidereal_24h": 45.0,      # -> 8 starting phases (sweep=150 deg/run,
+                               #    still 70% overlap between neighbors)
 }
 QUADRATURE_SCAN_N = 7201  # theta_orb scan resolution for root-finding alpha=90
 QUADRATURE_DEGENERATE_TOL_DEG = 0.5  # if alpha never departs this far from
@@ -706,8 +728,9 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
         "n_phases//2+1 frequency bins; retained_harmonic_count is the number of "
         "harmonics needed to capture CONVERGENCE_VARIANCE_THRESHOLD of the AC "
         "power. NOTE: n_phases differs hugely by rotation_mode (72 for "
-        "tidally_locked vs 8 for sidereal_24h), so raw retained-harmonic counts "
-        "are NOT directly comparable across rotation modes or against the "
+        "tidally_locked, 45 for resonant_3_2, 8 for sidereal_24h), so raw "
+        "retained-harmonic counts are NOT directly comparable across rotation "
+        "modes or against the "
         "orbital-phase grid's 1074-point theta_orb decomposition -- see "
         "harmonic_diagnostics.py, which also reports a Nyquist-normalized "
         "fraction for cross-grid comparison."
@@ -1034,6 +1057,22 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
         )
         plot_harmonic_diagnostics(harm_data, out_dir=DATA_DIR)
 
+    # SNR vs wavelength (full spectrum, a few representative starting
+    # phases per inclination) -- the existing summary_rot_snr_*.png only
+    # shows a single mid-band wavelength vs phase, which can look very
+    # different from the SNR at e.g. 0.5-0.8um given how much SNR varies
+    # across the band (shot-noise-dominated in the NIR, background-
+    # dominated in the red). Shared with proxima_phase_grid.py via
+    # snr_diagnostics.py.
+    from starry.extensions.reflect_dev_dir.snr_diagnostics import (
+        snr_data_from_live_results, plot_snr_vs_wavelength,
+    )
+    for variant in ["glint_on", "glint_off"]:
+        snr_data = snr_data_from_live_results(
+            all_results, theta_rot0_arr, wav, rotation_mode, variant=variant,
+        )
+        plot_snr_vs_wavelength(snr_data, out_dir=DATA_DIR)
+
 
 def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,
                          actual_overlap_frac, n_phases, quad_phase_init, quad_diag, wav,
@@ -1168,7 +1207,9 @@ if __name__ == "__main__":
     parser.add_argument("--test", action="store_true", help="Reduced-grid smoke test.")
     parser.add_argument(
         "--rotation-mode", choices=list(ROTATION_MODES.keys()), default="tidally_locked",
-        help="Rotation-period assumption: 'tidally_locked' (prot=porb=11.18465 d) or "
+        help="Rotation-period assumption: 'tidally_locked' (prot=porb=11.18465 d), "
+             "'resonant_3_2' (prot=(2/3)*porb=7.4564 d, a Mercury-like 3:2 spin-orbit "
+             "resonance -- faster than the orbit but not synchronous), or "
              "'sidereal_24h' (prot=1 d, independent of the orbital period).",
     )
     parser.add_argument(
