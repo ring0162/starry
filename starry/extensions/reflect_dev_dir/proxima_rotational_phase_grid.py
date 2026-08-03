@@ -11,8 +11,7 @@ sidereal rotation -- over the same coarse obliquity/inclination grid and
 the same HAMSTER DOY081 (Roccetti et al. 2024) Earth surface map as
 `proxima_phase_grid.py`.
 
-Design principle (same as proxima_phase_grid.py, see
-/Users/andrew/.claude/plans/humming-finding-key.md): reuse starry's own
+Design principle (same as proxima_phase_grid.py): reuse starry's own
 orbital/rotational geometry and this repo's own already-vetted primitives
 rather than re-deriving or duplicating them. Specifically reused, unchanged,
 from `proxima_phase_grid.py`: `compute_chunk` (oversampled diffuse+glint

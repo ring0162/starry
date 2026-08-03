@@ -15,9 +15,9 @@ obliquities combinations, 1074 orbital-phase points each), not a random
 ensemble -- no scrambling, no sampler persistence, no quadrature
 sub-integration.
 
-Design principle (see /Users/andrew/.claude/plans/humming-finding-key.md):
-reuse starry's own orbital/rotational geometry and exposure-time machinery
-wherever it exists, rather than hand-deriving coordinate transforms.
+Design principle: reuse starry's own orbital/rotational geometry and
+exposure-time machinery wherever it exists, rather than hand-deriving
+coordinate transforms.
 - `Planet.get_theta`/`get_phase`/`get_system_positions` (reflect_corrections.py)
   ARE starry's native rotation-angle/orbital-phase/position-vector geometry;
   nothing here re-derives them.
