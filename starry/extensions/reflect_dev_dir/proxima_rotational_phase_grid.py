@@ -94,9 +94,28 @@ from starry.extensions.reflect_dev_dir.proxima_phase_grid import (
     CONVERGENCE_VARIANCE_THRESHOLD,
     compute_inclination_anchors, compute_chunk, oversample_stencil,
     build_noise_context, compute_snr, resolution_element_rpow,
-    build_hamster_specmap_and_stellar_spectrum, harmonic_decomposition,
-    _git_commit,
+    build_hamster_specmap_and_stellar_spectrum, build_kofman_specmap_and_stellar_spectrum,
+    KOFMAN_YDEG_DEFAULT, harmonic_decomposition, _git_commit,
 )
+
+SURFACE_MODEL_BUILDERS = {
+    "hamster": build_hamster_specmap_and_stellar_spectrum,
+    "kofman": build_kofman_specmap_and_stellar_spectrum,
+}
+SURFACE_MAP_ID_TEXT = {
+    "hamster": (
+        "HAMSTER DOY081.nc (Roccetti et al. 2024 hyperspectral Earth albedo, "
+        "March equinox, 0% masked pixels), spatially binned to 2.5 deg -- see "
+        "build_hamster_surface_map.py / HAMSTER_MAP_CACHE in "
+        "proxima_phase_grid.py for the exact ydeg/smoothing used."
+    ),
+    "kofman": (
+        "Kofman et al. (2024) 5-class surface classification (ocean, snow, "
+        "soil, forest, grass -- pre-mixed into ocean/continent-composite/"
+        "cloud/snow SpectralMap regions), see earth_kofman2024_reflection.py "
+        "/ build_kofman_specmap_and_stellar_spectrum in proxima_phase_grid.py."
+    ),
+}
 
 DATA_DIR = os.path.join(OUT_DIR, "proxima_rotational_phase_grid_output")
 CODE_VERSION_DATE = datetime.datetime.now().isoformat()
@@ -683,11 +702,13 @@ def plot_surface_coverage(theta_rot0_arr, sweep_deg, rotation_mode, save_path):
 def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n_exp,
                        anchors, bounds, wav, inclinations, quad_phase_init, quad_diag,
                        sweep_deg, actual_step_deg, actual_overlap_frac, theta_rot0_arr,
-                       t_exp_centers_min):
-    path = os.path.join(DATA_DIR, f"proxima_rot_grid_{rotation_mode}_obl{obliquity_deg:g}.h5")
+                       t_exp_centers_min, surface_model="hamster", file_tag=None):
+    file_tag = file_tag or rotation_mode
+    path = os.path.join(DATA_DIR, f"proxima_rot_grid_{file_tag}_obl{obliquity_deg:g}.h5")
     f = h5py.File(path, "w")
 
     f.attrs["rotation_mode"] = rotation_mode
+    f.attrs["surface_model"] = surface_model
     f.attrs["prot_days"] = prot_days
     f.attrs["p_orb_days"] = P_ORB_DAYS
     f.attrs["semi_major_axis_au"] = SEMI_A_AU
@@ -695,12 +716,7 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
     f.attrs["eccentricity"] = 0.0
     f.attrs["obliquity_deg"] = obliquity_deg
     f.attrs["rstar_rsun"] = RSTAR_RSUN
-    f.attrs["surface_map_id"] = (
-        "HAMSTER DOY081.nc (Roccetti et al. 2024 hyperspectral Earth albedo, "
-        "March equinox, 0% masked pixels), spatially binned to 2.5 deg -- see "
-        "build_hamster_surface_map.py / HAMSTER_MAP_CACHE in "
-        "proxima_phase_grid.py for the exact ydeg/smoothing used."
-    )
+    f.attrs["surface_map_id"] = SURFACE_MAP_ID_TEXT[surface_model]
     f.attrs["ydeg"] = -1  # overwritten by caller with the real value
     f.attrs["iwa_mas"] = bounds["iwa_mas"]
     f.attrs["iwa_test_wavelength_nm"] = IWA_TEST_WAV_NM
@@ -830,7 +846,7 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
 def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, specmap, scalarmap,
                                     star_spec, wav, theta_rot0_arr, t_exp_centers_min, prot_days,
                                     phase_init_quad_deg, sweep_deg, log_fh, rotation_mode,
-                                    ocean_mask=None, include_orbital_doppler=True):
+                                    ocean_mask=None, include_orbital_doppler=True, file_tag=None):
     n_phases = len(theta_rot0_arr)
     nwav = len(wav)
     n_exp = len(t_exp_centers_min)
@@ -958,14 +974,15 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
     h5f["harmonic_decomposition_glint_on/retained_harmonic_count"][i_inc] = harm_on["retained_harmonics"]
     h5f.flush()
 
+    file_tag = file_tag or rotation_mode
     inc_tag = f"i{inclination_deg:.1f}"
     plot_surface_snapshots(
         planet, theta_rot0_arr, sweep_deg, rotation_mode, obliquity_deg, inclination_deg,
-        os.path.join(DATA_DIR, f"surface_snapshots_{rotation_mode}_obl{obliquity_deg:g}_{inc_tag}.png"),
+        os.path.join(DATA_DIR, f"surface_snapshots_{file_tag}_obl{obliquity_deg:g}_{inc_tag}.png"),
     )
     plot_glint_region_snapshots(
         planet, theta_rot0_arr, sweep_deg, rotation_mode, obliquity_deg, inclination_deg,
-        os.path.join(DATA_DIR, f"glint_region_snapshots_{rotation_mode}_obl{obliquity_deg:g}_{inc_tag}.png"),
+        os.path.join(DATA_DIR, f"glint_region_snapshots_{file_tag}_obl{obliquity_deg:g}_{inc_tag}.png"),
     )
 
     return dict(
@@ -1063,32 +1080,33 @@ def plot_glint_ratio_spectra(inc_results, theta_rot0_arr, wav, rotation_mode, ob
     plt.close(fig)
 
 
-def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_deg):
+def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_deg, file_tag=None):
+    file_tag = file_tag or rotation_mode
     mid_wav = len(wav) // 2
     for obl, inc_results in all_results.items():
         plot_reflectance_spectra(
             inc_results, theta_rot0_arr, wav, rotation_mode, obl,
-            os.path.join(DATA_DIR, f"summary_rot_reflectance_{rotation_mode}_obl{obl:g}_glint_on.png"),
+            os.path.join(DATA_DIR, f"summary_rot_reflectance_{file_tag}_obl{obl:g}_glint_on.png"),
             variant="glint_on",
         )
         plot_reflectance_spectra(
             inc_results, theta_rot0_arr, wav, rotation_mode, obl,
-            os.path.join(DATA_DIR, f"summary_rot_reflectance_{rotation_mode}_obl{obl:g}_glint_off.png"),
+            os.path.join(DATA_DIR, f"summary_rot_reflectance_{file_tag}_obl{obl:g}_glint_off.png"),
             variant="glint_off",
         )
         plot_glint_ratio_spectra(
             inc_results, theta_rot0_arr, wav, rotation_mode, obl,
-            os.path.join(DATA_DIR, f"summary_rot_reflectance_{rotation_mode}_obl{obl:g}_glint_ratio.png"),
+            os.path.join(DATA_DIR, f"summary_rot_reflectance_{file_tag}_obl{obl:g}_glint_ratio.png"),
         )
         fig, ax = plt.subplots(figsize=(10, 6))
         for inc_deg, res in sorted(inc_results.items()):
             ax.plot(theta_rot0_arr, res["full_glint_on"][:, mid_wav], "o-", label=f"i={inc_deg:.1f} deg")
         ax.set_xlabel("Starting rotational phase theta_rot0 (deg)")
         ax.set_ylabel(f"Co-added flux (10 hr) @ {wav[mid_wav]:.2f} um")
-        ax.set_title(f"Rotational-phase comparison ({rotation_mode}), obliquity={obl} deg")
+        ax.set_title(f"Rotational-phase comparison ({file_tag}), obliquity={obl} deg")
         ax.legend()
         fig.tight_layout()
-        fig.savefig(os.path.join(DATA_DIR, f"summary_rot_lightcurves_{rotation_mode}_obl{obl:g}.png"), dpi=120)
+        fig.savefig(os.path.join(DATA_DIR, f"summary_rot_lightcurves_{file_tag}_obl{obl:g}.png"), dpi=120)
         plt.close(fig)
 
         fig, ax = plt.subplots(figsize=(10, 6))
@@ -1096,15 +1114,15 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
             ax.plot(theta_rot0_arr, res["snr_glint_on"][:, mid_wav], "o-", label=f"i={inc_deg:.1f} deg")
         ax.set_xlabel("Starting rotational phase theta_rot0 (deg)")
         ax.set_ylabel(f"SNR (10 hr co-add) @ {wav[mid_wav]:.2f} um")
-        ax.set_title(f"SNR vs starting rotational phase ({rotation_mode}), obliquity={obl} deg")
+        ax.set_title(f"SNR vs starting rotational phase ({file_tag}), obliquity={obl} deg")
         ax.legend()
         fig.tight_layout()
-        fig.savefig(os.path.join(DATA_DIR, f"summary_rot_snr_{rotation_mode}_obl{obl:g}.png"), dpi=120)
+        fig.savefig(os.path.join(DATA_DIR, f"summary_rot_snr_{file_tag}_obl{obl:g}.png"), dpi=120)
         plt.close(fig)
 
     plot_surface_coverage(
         theta_rot0_arr, sweep_deg, rotation_mode,
-        os.path.join(DATA_DIR, f"summary_rot_coverage_{rotation_mode}.png"),
+        os.path.join(DATA_DIR, f"summary_rot_coverage_{file_tag}.png"),
     )
 
     # Harmonic/Fourier decomposition diagnostics (spec section 7) -- shared
@@ -1112,13 +1130,17 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
     # one implementation of these plots regardless of which grid script
     # produced the data (the DFT is over theta_rot0 here instead of
     # theta_orb, but harmonic_decomposition() itself doesn't care which
-    # periodic variable it's given).
+    # periodic variable it's given). `file_tag` (not the bare `rotation_mode`)
+    # is passed through as this function's own `rotation_mode` labeling
+    # argument, since it only uses that value for filenames/titles -- this
+    # keeps a kofman-tagged run's harmonic diagnostic files from colliding
+    # with an existing hamster run's files of the same rotation_mode.
     from starry.extensions.reflect_dev_dir.harmonic_diagnostics import (
         harmonic_data_from_live_results, plot_harmonic_diagnostics,
     )
     for variant in ["glint_on", "glint_off"]:
         harm_data = harmonic_data_from_live_results(
-            all_results, wav, source="rotational", rotation_mode=rotation_mode, variant=variant,
+            all_results, wav, source="rotational", rotation_mode=file_tag, variant=variant,
         )
         plot_harmonic_diagnostics(harm_data, out_dir=DATA_DIR)
 
@@ -1134,19 +1156,21 @@ def make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_de
     )
     for variant in ["glint_on", "glint_off"]:
         snr_data = snr_data_from_live_results(
-            all_results, theta_rot0_arr, wav, rotation_mode, variant=variant,
+            all_results, theta_rot0_arr, wav, file_tag, variant=variant,
         )
         plot_snr_vs_wavelength(snr_data, out_dir=DATA_DIR)
 
 
 def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,
                          actual_overlap_frac, n_phases, quad_phase_init, quad_diag, wav,
-                         include_orbital_doppler=True):
+                         include_orbital_doppler=True, surface_model="hamster", file_tag=None):
+    file_tag = file_tag or rotation_mode
     manifest = dict(
         timestamp=CODE_VERSION_DATE,
         git_commit=_git_commit(),
         include_orbital_doppler=include_orbital_doppler,
         rotation_mode=rotation_mode,
+        surface_model=surface_model,
         prot_days=prot_days,
         p_orb_days=P_ORB_DAYS,
         semi_a_au=SEMI_A_AU, dist_pc=DIST_PC, rstar_rsun=RSTAR_RSUN, eccentricity=0.0,
@@ -1174,7 +1198,7 @@ def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, act
         numpy_version=np.__version__, starry_version=getattr(starry, "__version__", "unknown"),
         h5py_version=h5py.__version__,
     )
-    with open(os.path.join(DATA_DIR, f"run_manifest_{rotation_mode}.json"), "w") as fh:
+    with open(os.path.join(DATA_DIR, f"run_manifest_{file_tag}.json"), "w") as fh:
         json.dump(manifest, fh, indent=2, default=str)
 
 
@@ -1182,9 +1206,14 @@ def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, act
 # Main
 # ---------------------------------------------------------------------------
 def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
-         include_orbital_doppler=True):
+         include_orbital_doppler=True, surface_model="hamster", kofman_ydeg=KOFMAN_YDEG_DEFAULT,
+         kofman_smoothing=None, kofman_include_clouds=False, kofman_include_snow=True):
     os.makedirs(DATA_DIR, exist_ok=True)
     prot_days = ROTATION_MODES[rotation_mode]
+    # Distinguishes output filenames from the default hamster run of the same
+    # rotation_mode, so a kofman comparison run never overwrites existing
+    # hamster HDF5/PNG output sitting in the same DATA_DIR.
+    file_tag = rotation_mode if surface_model == "hamster" else f"{rotation_mode}_{surface_model}"
 
     anchors, bounds = compute_inclination_anchors()
     print(f"Inclination anchors (deg): {anchors}", flush=True)
@@ -1209,11 +1238,22 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
         obliquities = OBLIQUITIES_DEG
         theta_rot0_arr = theta_rot0_full
 
-    earth_map, specmap, scalarmap, wav, star_spec, ocean_mask = (
-        build_hamster_specmap_and_stellar_spectrum(map_cache=hamster_cache)
-    )
-    print(f"Wavelength grid: {len(wav)} channels, {wav[0]:.3f}-{wav[-1]:.3f} um "
-          f"(HAMSTER native resolution, 10nm linear spacing).", flush=True)
+    if surface_model == "hamster":
+        earth_map, specmap, scalarmap, wav, star_spec, ocean_mask = (
+            build_hamster_specmap_and_stellar_spectrum(map_cache=hamster_cache)
+        )
+    elif surface_model == "kofman":
+        earth_map, specmap, scalarmap, wav, star_spec, ocean_mask = (
+            build_kofman_specmap_and_stellar_spectrum(
+                ydeg=kofman_ydeg, smoothing=kofman_smoothing,
+                include_clouds=kofman_include_clouds, include_snow=kofman_include_snow,
+                map_cache=hamster_cache,  # only used to default the wav grid, see docstring
+            )
+        )
+    else:
+        raise ValueError(f"Unknown surface_model={surface_model!r}, expected one of {list(SURFACE_MODEL_BUILDERS)}")
+    print(f"Surface model: {surface_model}", flush=True)
+    print(f"Wavelength grid: {len(wav)} channels, {wav[0]:.3f}-{wav[-1]:.3f} um", flush=True)
     print(f"Surface map ydeg={earth_map.ydeg}; ringing check: {earth_map.ringing_check}", flush=True)
     print(f"Ocean mask / glint: {'enabled' if ocean_mask is not None else 'DISABLED (no mask)'}", flush=True)
 
@@ -1227,11 +1267,11 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
               f"(max|alpha-90|={diag['max_abs_dev_deg']:.3f} deg"
               f"{', DEGENERATE (near face-on)' if diag['degenerate'] else ''})", flush=True)
 
-    log_path = os.path.join(DATA_DIR, f"run_log_{rotation_mode}.txt")
+    log_path = os.path.join(DATA_DIR, f"run_log_{file_tag}.txt")
     all_results = {}
     with open(log_path, "a") as log_fh:
         log_fh.write(f"\n=== Run started {CODE_VERSION_DATE} rotation_mode={rotation_mode} "
-                       f"test_mode={test_mode} ===\n")
+                       f"surface_model={surface_model} test_mode={test_mode} ===\n")
 
         for obl in obliquities:
             n_inc = len(inclinations)
@@ -1239,31 +1279,32 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
                 rotation_mode, prot_days, obl, n_inc, len(theta_rot0_arr), n_exp,
                 anchors, bounds, wav, inclinations, quad_phase_init, quad_diag,
                 sweep_deg, actual_step_deg, actual_overlap_frac, theta_rot0_arr,
-                t_exp_centers_min,
+                t_exp_centers_min, surface_model=surface_model, file_tag=file_tag,
             )
             h5f.attrs["ydeg"] = earth_map.ydeg
             all_results[obl] = {}
 
             for i_inc, inc in enumerate(inclinations):
-                print(f"\n=== [{rotation_mode}] obliquity={obl} deg, inclination={inc:.3f} deg "
+                print(f"\n=== [{file_tag}] obliquity={obl} deg, inclination={inc:.3f} deg "
                       f"({i_inc + 1}/{n_inc}), {len(theta_rot0_arr)} starting phases ===", flush=True)
                 res = process_rotation_combination(
                     h5f, i_inc, inc, obl, specmap, scalarmap, star_spec, wav,
                     theta_rot0_arr, t_exp_centers_min, prot_days,
                     quad_phase_init[inc], sweep_deg, log_fh, rotation_mode, ocean_mask=ocean_mask,
-                    include_orbital_doppler=include_orbital_doppler,
+                    include_orbital_doppler=include_orbital_doppler, file_tag=file_tag,
                 )
                 all_results[obl][inc] = res
 
             h5f.close()
-            print(f"Wrote {os.path.join(DATA_DIR, f'proxima_rot_grid_{rotation_mode}_obl{obl:g}.h5')}",
+            print(f"Wrote {os.path.join(DATA_DIR, f'proxima_rot_grid_{file_tag}_obl{obl:g}.h5')}",
                    flush=True)
 
     if not test_mode:
-        make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_deg)
+        make_summary_plots(all_results, theta_rot0_arr, wav, rotation_mode, sweep_deg, file_tag=file_tag)
     write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, actual_step_deg,
                          actual_overlap_frac, n_phases_full, quad_phase_init, quad_diag, wav,
-                         include_orbital_doppler=include_orbital_doppler)
+                         include_orbital_doppler=include_orbital_doppler, surface_model=surface_model,
+                         file_tag=file_tag)
     print("\nRUN COMPLETE.", flush=True)
 
 
@@ -1281,7 +1322,10 @@ if __name__ == "__main__":
         "--hamster-cache", type=str, default=None,
         help="Override path to the pre-fitted HAMSTER surface-map .npz cache. Defaults to "
              "the same HAMSTER_MAP_CACHE used by proxima_phase_grid.py "
-             "(doy081_surface_map_ydeg30.npz: ydeg=30, smoothing=0.065, 211 channels).",
+             "(doy081_surface_map_ydeg30.npz: ydeg=30, smoothing=0.065, 211 channels). Also "
+             "used with --surface-model kofman, purely to default that run's wavelength grid "
+             "to HAMSTER's own (for a same-wav-grid comparison) -- see "
+             "build_kofman_specmap_and_stellar_spectrum's docstring.",
     )
     parser.add_argument(
         "--no-orbital-doppler", action="store_true",
@@ -1290,6 +1334,45 @@ if __name__ == "__main__":
              "glint, and perfect-reflector flux -- matches ReflectObservation's own "
              "include_orbital_doppler=True default.",
     )
+    parser.add_argument(
+        "--surface-model", choices=list(SURFACE_MODEL_BUILDERS.keys()), default="hamster",
+        help="Surface reflectance model: 'hamster' (default -- HAMSTER DOY081 hyperspectral "
+             "Earth albedo, per-pixel continuous spectra) or 'kofman' (the original Kofman "
+             "et al. 2024 5-class classification -- ocean, snow, soil, forest, grass -- for "
+             "comparison; see build_kofman_specmap_and_stellar_spectrum in "
+             "proxima_phase_grid.py). Output files are tagged with the surface model "
+             "whenever it isn't 'hamster', so a kofman run never overwrites an existing "
+             "hamster run's output in the same directory.",
+    )
+    parser.add_argument(
+        "--kofman-ydeg", type=int, default=KOFMAN_YDEG_DEFAULT,
+        help="Spherical harmonic degree for --surface-model kofman (default matches Kofman "
+             "et al. 2024's own recommended minimum). Ignored for --surface-model hamster.",
+    )
+    parser.add_argument(
+        "--kofman-smoothing", type=float, default=None,
+        help="Map-fit smoothing for --surface-model kofman (reduces coastline Gibbs "
+             "ringing; passed to starry.Map.load()). Defaults to None, meaning "
+             "find_minimal_smoothing() picks the contrast-maximizing value automatically "
+             "(see build_kofman_specmap_and_stellar_spectrum's docstring) -- pass a value "
+             "here to use a fixed smoothing instead. Ignored for --surface-model hamster.",
+    )
+    parser.add_argument(
+        "--kofman-clouds", action="store_true",
+        help="Enable stochastic cloud patches in --surface-model kofman (default off -- "
+             "matching earth_kofman2024_reflection.py's own recommendation to reproduce "
+             "the cloud-free case first, and because SpectralMap.add_clouds's default "
+             "patch size currently blankets Kofman's whole 91x144 grid in cloud, crashing "
+             "get_areas() with KeyError -- see build_kofman_specmap_and_stellar_spectrum's "
+             "docstring). Ignored for --surface-model hamster.",
+    )
+    parser.add_argument(
+        "--no-kofman-snow", action="store_true",
+        help="Disable the polar ice caps in --surface-model kofman. Ignored for "
+             "--surface-model hamster.",
+    )
     args = parser.parse_args()
     main(test_mode=args.test, rotation_mode=args.rotation_mode, hamster_cache=args.hamster_cache,
-         include_orbital_doppler=not args.no_orbital_doppler)
+         include_orbital_doppler=not args.no_orbital_doppler, surface_model=args.surface_model,
+         kofman_ydeg=args.kofman_ydeg, kofman_smoothing=args.kofman_smoothing,
+         kofman_include_clouds=args.kofman_clouds, kofman_include_snow=not args.no_kofman_snow)

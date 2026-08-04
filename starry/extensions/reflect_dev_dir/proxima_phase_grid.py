@@ -74,6 +74,7 @@ from starry.extensions.reflect_dev_dir.reflect_corrections import (
     load_other_spectra,
     build_continent_spectra,
     _doppler_shift_rows,
+    find_minimal_smoothing,
 )
 
 DATA_DIR = os.path.join(OUT_DIR, "proxima_phase_grid_output")
@@ -902,6 +903,156 @@ def build_hamster_specmap_and_stellar_spectrum(map_cache=None):
         ),
     )
     surface_info = types.SimpleNamespace(ydeg=ydeg, ringing_check=ringing_check)
+
+    return surface_info, spec_map, scalar_map, wav, star_spec, ocean_mask
+
+
+KOFMAN_YDEG_DEFAULT = 20  # Kofman et al. 2024's own recommended minimum (see
+                          # earth_kofman2024_reflection.build_earth_spectralmap
+                          # docstring); much coarser than HAMSTER's ydeg=30
+                          # since the surface itself is only piecewise-constant
+                          # per class, not continuously varying.
+
+
+def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT,
+                                                 smoothing=None, include_clouds=False,
+                                                 include_snow=True, map_cache=None):
+    """
+    Build spec_map/scalar_map from the original Kofman et al. (2024) 5-class
+    surface classification (ocean, snow, soil, forest, grass -- pre-mixed
+    into 4 `SpectralMap` regions: ocean, a weighted continent composite,
+    cloud, snow; see earth_kofman2024_reflection.build_earth_spectra's
+    docstring) instead of the HAMSTER hyperspectral map, for a direct
+    comparison between the two surface models.
+
+    Same `(surface_info, spec_map, scalar_map, wav, star_spec, ocean_mask)`
+    return contract as `build_hamster_specmap_and_stellar_spectrum` --
+    interchangeable with it everywhere that function is used.
+
+    `wav` defaults to HAMSTER's own cached wavelength grid (loaded from
+    `map_cache` or `HAMSTER_MAP_CACHE`) so the two surface models are
+    compared on identical wavelength sampling by default; pass an explicit
+    `wav` to override.
+
+    `smoothing` defaults to None, meaning: run `find_minimal_smoothing()`
+    (reflect_corrections.py) on a representative land/ocean albedo image at
+    the given `ydeg` and use the contrast-maximizing value it finds, instead
+    of a hand-picked constant -- the same ringing-vs-contrast tradeoff
+    HAMSTER's own smoothing was tuned for (see
+    `build_hamster_specmap_and_stellar_spectrum`'s docstring), just run
+    inline here at call time rather than cached from an offline sweep,
+    since Kofman's per-call SH fit is already cheap enough (unlike HAMSTER's
+    211-channel fit) that there's no need for a separate caching step. Pass
+    an explicit `smoothing` to skip this and use a fixed value instead.
+
+    `include_clouds` defaults to False -- matching
+    earth_kofman2024_reflection.build_earth_spectralmap's own docstring
+    ("Set False to reproduce the paper's cloud-free spectra first, then
+    True for the cloudy case"). This isn't just following that suggested
+    order: passing include_clouds=True was verified this session to
+    actually crash SpectralMap.get_areas() with `KeyError: 1.0`, because
+    `SpectralMap.add_clouds`'s default `cloud_dims=(30, 120)` (an angular
+    diameter *in degrees*) generates patches large enough, at Kofman's
+    91x144-pixel grid, to blanket the ENTIRE map in "cloud" -- confirmed
+    directly: `np.unique(map)` after `add_clouds` was `[2.0]` only, with
+    ocean/continent/snow all overwritten. That's a real bug in the cloud
+    patch sizing for this grid resolution (in earth_kofman2024_reflection.py
+    / reflect_corrections.py, not something introduced here) -- passing
+    include_clouds=True will hit it until that's fixed independently.
+
+    Unlike HAMSTER's real land/ocean geography, `make_land_ocean_mask()`
+    (earth_kofman2024_reflection.py) falls back to a crude continent
+    bounding-box approximation when cartopy isn't installed (60% land vs.
+    Earth's actual ~29% -- see that function's own printed warning); the
+    ocean_mask returned here is only as accurate as whatever that function
+    produces in the current environment.
+
+    Deliberately does NOT call earth_kofman2024_reflection.build_earth_spectralmap()
+    directly: that function builds its map via `from starry.extensions.reflect_dev_dir
+    import SpectralMap`, which resolves (see that package's __init__.py) to the
+    OLDER, un-corrected `reflect.SpectralMap` -- not `reflect_corrections.SpectralMap`,
+    the bugfixed class this entire pipeline (Planet, compute_chunk, specular_flux,
+    ...) is otherwise built on exclusively. That older class's `get_areas()` raises
+    `KeyError: 1.0` on this exact land/ocean mask, and even where it doesn't outright
+    crash, using a different, independently-bugfixed SpectralMap implementation for
+    only the Kofman comparison would undermine the comparison itself. Instead, this
+    reuses only `build_earth_spectra`/`make_land_ocean_mask` (plain data helpers,
+    no SpectralMap dependency) and constructs the corrected `SpectralMap` (imported
+    at this module's top) with the identical arguments build_earth_spectralmap
+    itself uses.
+    """
+    if wav is None:
+        cache = map_cache or HAMSTER_MAP_CACHE
+        if not os.path.exists(cache):
+            raise FileNotFoundError(
+                f"No wav given and {cache} not found to default from -- either run "
+                f"build_hamster_surface_map.py first or pass wav= explicitly."
+            )
+        wav = np.load(cache)["wav"]
+
+    from starry.extensions.reflect_dev_dir.earth_kofman2024_reflection import (
+        build_earth_spectra, make_land_ocean_mask,
+    )
+
+    print(f"Building Kofman et al. (2024) 5-class surface map (ydeg={ydeg}, "
+          f"clouds={include_clouds}, snow={include_snow})...", flush=True)
+    land_mask = make_land_ocean_mask(nlat=91, nlon=144)
+    kofman_spectra = build_earth_spectra(wav)
+
+    if smoothing is None:
+        # Representative land/ocean albedo image at the map's own scalar
+        # reference wavelength (scalar_wav=0.7um below) -- the sharp
+        # land/ocean boundary this image carries is the dominant source of
+        # ringing (snow caps are smooth low-frequency polar bands by
+        # comparison, and clouds are off by default -- see include_clouds's
+        # docstring), so tuning against it is representative of the map as
+        # a whole, the same way HAMSTER's fixed smoothing was tuned against
+        # a handful of representative wavelength images rather than all 211.
+        scalar_idx = int(np.argmin(np.abs(wav - 0.7)))
+        test_image = land_mask.copy()
+        test_image[test_image == 1.0] = kofman_spectra["cont"][scalar_idx]
+        test_image[test_image == 0.0] = kofman_spectra["ocean"][scalar_idx]
+        print(f"  Finding minimal smoothing for ydeg={ydeg} at wav={wav[scalar_idx]:.3f} um...",
+              flush=True)
+        smoothing_result = find_minimal_smoothing(test_image, ydeg, verbose=False)
+        smoothing = smoothing_result["smoothing"]
+        print(f"  -> smoothing={smoothing:.4f} (ringing-free threshold="
+              f"{smoothing_result['smoothing_ringing_free']}, converged="
+              f"{smoothing_result['converged']})", flush=True)
+
+    earth_map = SpectralMap(
+        map_image=land_mask.copy(),
+        wav=wav,
+        cont_id=1.0, cont_spec=kofman_spectra["cont"],
+        ocean_id=0.0, ocean_spec=kofman_spectra["ocean"],
+        cloud_id=2.0 if include_clouds else None,
+        cloud_spec=kofman_spectra["cloud"] if include_clouds else None,
+        cloud_dims=(30, 120), cloud_num=6,
+        snow_id=3.0 if include_snow else None,
+        snow_spec=kofman_spectra["snow"] if include_snow else None,
+        snow_dims=(10, 20, 10, 20),
+        ydeg=ydeg, scalar_wav=0.7, smoothing=smoothing, roughness=0.0,
+    )
+    spec_map, scalar_map, *_ = earth_map.get_specmap(plot_scalar=False, return_map_only=False)
+
+    ocean_mask = 1.0 - land_mask  # make_land_ocean_mask: 1.0=land, 0.0=ocean
+
+    other_spec = load_other_spectra()
+    native_wav_um, native_flux = other_spec["prox_cen_muscles"][:, 0], other_spec["prox_cen_muscles"][:, 1]
+    star_flux_resampled = spectres(wav, native_wav_um, native_flux)
+    star_spec = star_flux_resampled * 1e-7 * 1e-6 * wav / (h.value * c.value)
+
+    import types
+    surface_info = types.SimpleNamespace(
+        ydeg=ydeg,
+        ringing_check=dict(
+            passed=None,
+            note="Not validated (no check_ringing()/measure_ringing() run for the Kofman "
+                 "5-class map -- see build_hamster_specmap_and_stellar_spectrum's ydeg=30 "
+                 "validation for comparison; this map uses ydeg=20 per Kofman et al. 2024's "
+                 "own recommendation, not independently re-verified here).",
+        ),
+    )
 
     return surface_info, spec_map, scalar_map, wav, star_spec, ocean_mask
 
