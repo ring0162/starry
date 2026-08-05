@@ -1207,7 +1207,7 @@ def write_run_manifest(rotation_mode, prot_days, anchors, bounds, sweep_deg, act
 # ---------------------------------------------------------------------------
 def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
          include_orbital_doppler=True, surface_model="hamster", kofman_ydeg=KOFMAN_YDEG_DEFAULT,
-         kofman_smoothing=None, kofman_include_clouds=False, kofman_include_snow=True):
+         kofman_smoothing=None, kofman_include_snow=True, kofman_map_path=None):
     os.makedirs(DATA_DIR, exist_ok=True)
     prot_days = ROTATION_MODES[rotation_mode]
     # Distinguishes output filenames from the default hamster run of the same
@@ -1245,9 +1245,9 @@ def main(test_mode=False, rotation_mode="tidally_locked", hamster_cache=None,
     elif surface_model == "kofman":
         earth_map, specmap, scalarmap, wav, star_spec, ocean_mask = (
             build_kofman_specmap_and_stellar_spectrum(
-                ydeg=kofman_ydeg, smoothing=kofman_smoothing,
-                include_clouds=kofman_include_clouds, include_snow=kofman_include_snow,
+                ydeg=kofman_ydeg, smoothing=kofman_smoothing, include_snow=kofman_include_snow,
                 map_cache=hamster_cache,  # only used to default the wav grid, see docstring
+                kofman_map_path=kofman_map_path,
             )
         )
     else:
@@ -1358,21 +1358,21 @@ if __name__ == "__main__":
              "here to use a fixed smoothing instead. Ignored for --surface-model hamster.",
     )
     parser.add_argument(
-        "--kofman-clouds", action="store_true",
-        help="Enable stochastic cloud patches in --surface-model kofman (default off -- "
-             "matching earth_kofman2024_reflection.py's own recommendation to reproduce "
-             "the cloud-free case first, and because SpectralMap.add_clouds's default "
-             "patch size currently blankets Kofman's whole 91x144 grid in cloud, crashing "
-             "get_areas() with KeyError -- see build_kofman_specmap_and_stellar_spectrum's "
-             "docstring). Ignored for --surface-model hamster.",
+        "--no-kofman-snow", action="store_true",
+        help="Disable the real MOD10CM/NSIDC snow/ice injection in --surface-model kofman. "
+             "Ignored for --surface-model hamster.",
     )
     parser.add_argument(
-        "--no-kofman-snow", action="store_true",
-        help="Disable the polar ice caps in --surface-model kofman. Ignored for "
-             "--surface-model hamster.",
+        "--kofman-map-path", type=str, default=None,
+        help="Path to the .nc surface map cache for --surface-model kofman, written by "
+             "kofman2024_surface_map.py's save_map() from real MODIS MCD12C1/MOD10CM/NSIDC "
+             "data (ocean fraction is one of MCD12C1's own land-cover classes, known "
+             "per-pixel from the data -- no geometric approximation). Defaults to "
+             "KOFMAN_SURFACE_MAP_CACHE (kofman_surface_map.nc next to this script). Ignored "
+             "for --surface-model hamster.",
     )
     args = parser.parse_args()
     main(test_mode=args.test, rotation_mode=args.rotation_mode, hamster_cache=args.hamster_cache,
          include_orbital_doppler=not args.no_orbital_doppler, surface_model=args.surface_model,
          kofman_ydeg=args.kofman_ydeg, kofman_smoothing=args.kofman_smoothing,
-         kofman_include_clouds=args.kofman_clouds, kofman_include_snow=not args.no_kofman_snow)
+         kofman_include_snow=not args.no_kofman_snow, kofman_map_path=args.kofman_map_path)

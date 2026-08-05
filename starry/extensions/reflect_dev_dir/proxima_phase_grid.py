@@ -913,17 +913,21 @@ KOFMAN_YDEG_DEFAULT = 20  # Kofman et al. 2024's own recommended minimum (see
                           # since the surface itself is only piecewise-constant
                           # per class, not continuously varying.
 
+KOFMAN_SURFACE_MAP_CACHE = os.path.join(OUT_DIR, "kofman_surface_map.nc")  # written by
+                          # kofman2024_surface_map.py's real MODIS MCD12C1 (land cover) +
+                          # MOD10CM/NSIDC (snow/ice) pipeline via its save_map() -- see
+                          # that script's --help / build_spectralmap_from_modis docstring.
+
 
 def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT,
-                                                 smoothing=None, include_clouds=False,
-                                                 include_snow=True, map_cache=None):
+                                                 smoothing=None, include_snow=True,
+                                                 map_cache=None, kofman_map_path=None):
     """
     Build spec_map/scalar_map from the original Kofman et al. (2024) 5-class
-    surface classification (ocean, snow, soil, forest, grass -- pre-mixed
-    into 4 `SpectralMap` regions: ocean, a weighted continent composite,
-    cloud, snow; see earth_kofman2024_reflection.build_earth_spectra's
-    docstring) instead of the HAMSTER hyperspectral map, for a direct
-    comparison between the two surface models.
+    surface classification (ocean, snow, soil, forest, grass), using REAL
+    per-pixel MODIS MCD12C1 land-cover fractions (+ MOD10CM/NSIDC snow/ice) --
+    not a geometric approximation -- for a direct comparison against the
+    HAMSTER hyperspectral map.
 
     Same `(surface_info, spec_map, scalar_map, wav, star_spec, ocean_mask)`
     return contract as `build_hamster_specmap_and_stellar_spectrum` --
@@ -933,6 +937,23 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
     `map_cache` or `HAMSTER_MAP_CACHE`) so the two surface models are
     compared on identical wavelength sampling by default; pass an explicit
     `wav` to override.
+
+    Land cover comes from `kofman_map_path` (default `KOFMAN_SURFACE_MAP_CACHE`,
+    i.e. `kofman_surface_map.nc`), a NetCDF4 file written by
+    `kofman2024_surface_map.py`'s `save_map()` after processing the real MODIS
+    MCD12C1 annual land-cover product (ocean fraction is one of that product's
+    own IGBP classes, known per-pixel from the data itself -- no geometric
+    approximation or cartopy dependency needed) plus MOD10CM/NSIDC for
+    snow/sea-ice. Raises `FileNotFoundError` with instructions if that cache
+    doesn't exist -- run `kofman2024_surface_map.py` first (it also supports
+    building straight from the raw MODIS/NSIDC files; see its own --help), or
+    pass `kofman_map_path=` at an existing cache. This deliberately does not
+    fall back to a cruder approximation: an earlier version of this function
+    used `earth_kofman2024_reflection.make_land_ocean_mask()`'s crude lon/lat
+    continent bounding boxes (60% land vs. Earth's real ~29%) whenever cartopy
+    wasn't installed, which produced very unrealistic-looking (if internally
+    self-consistent) coastlines -- the real MODIS data removes the need for
+    that fallback (and for cartopy) entirely.
 
     `smoothing` defaults to None, meaning: run `find_minimal_smoothing()`
     (reflect_corrections.py) on a representative land/ocean albedo image at
@@ -945,41 +966,49 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
     211-channel fit) that there's no need for a separate caching step. Pass
     an explicit `smoothing` to skip this and use a fixed value instead.
 
-    `include_clouds` defaults to False -- matching
-    earth_kofman2024_reflection.build_earth_spectralmap's own docstring
-    ("Set False to reproduce the paper's cloud-free spectra first, then
-    True for the cloudy case"). This isn't just following that suggested
-    order: passing include_clouds=True was verified this session to
-    actually crash SpectralMap.get_areas() with `KeyError: 1.0`, because
-    `SpectralMap.add_clouds`'s default `cloud_dims=(30, 120)` (an angular
-    diameter *in degrees*) generates patches large enough, at Kofman's
-    91x144-pixel grid, to blanket the ENTIRE map in "cloud" -- confirmed
-    directly: `np.unique(map)` after `add_clouds` was `[2.0]` only, with
-    ocean/continent/snow all overwritten. That's a real bug in the cloud
-    patch sizing for this grid resolution (in earth_kofman2024_reflection.py
-    / reflect_corrections.py, not something introduced here) -- passing
-    include_clouds=True will hit it until that's fixed independently.
+    No cloud region and no `SpectralMap.add_clouds`/`add_poles`/`add_coast` calls:
+    those three methods exist to synthesize plausible enhancements (stochastic
+    cloud patches, idealized polar ice bands, a coastline buffer) on top of a
+    hand-built binary land/ocean image with no independent cloud/snow/coastline
+    data of its own -- see `build_earth_specmap_and_stellar_spectrum` (this
+    module) for that workflow, which loads `starry/img/earth.png` and calls all
+    three. The Kofman 5-class map has no such gap to fill: MCD12C1 already
+    supplies real per-pixel land cover (so no cont/ocean geometric guessing is
+    needed), Kofman's own 5 categories don't include a cloud class at all (the
+    paper's categories are ocean/snow/soil/forest/grass, not 6), and
+    MOD10CM/NSIDC supply the real snow/sea-ice mask directly (injected below) --
+    so there's nothing left for these synthetic-enhancement methods to usefully
+    add here.
 
-    Unlike HAMSTER's real land/ocean geography, `make_land_ocean_mask()`
-    (earth_kofman2024_reflection.py) falls back to a crude continent
-    bounding-box approximation when cartopy isn't installed (60% land vs.
-    Earth's actual ~29% -- see that function's own printed warning); the
-    ocean_mask returned here is only as accurate as whatever that function
-    produces in the current environment.
+    (`add_clouds`/`add_poles` also turned out to be broken as ways to express
+    "add nothing" -- `add_clouds`'s default patch size blankets Kofman's whole
+    91x144 grid, and `add_poles(0,0,0,0)` hits Python/numpy's `-0 == 0`, so
+    `map[-sea_south:]` with `sea_south=0` selects the entire map instead of an
+    empty slice, wiping it to a single value either way. Not a design flaw in
+    those methods for their actual intended use -- `build_earth_specmap_and_
+    stellar_spectrum` always calls them with real, nonzero pixel-row/patch-size
+    arguments -- just confirmation they were never meant to be called with
+    "do nothing" arguments the way disabling them here would have required.)
+
+    `include_snow`, when True, injects the REAL MOD10CM/NSIDC snow/ice mask
+    directly into `earth_map.map` after construction (see below) -- not via
+    `add_poles`, for the reason above.
 
     Deliberately does NOT call earth_kofman2024_reflection.build_earth_spectralmap()
-    directly: that function builds its map via `from starry.extensions.reflect_dev_dir
-    import SpectralMap`, which resolves (see that package's __init__.py) to the
-    OLDER, un-corrected `reflect.SpectralMap` -- not `reflect_corrections.SpectralMap`,
-    the bugfixed class this entire pipeline (Planet, compute_chunk, specular_flux,
-    ...) is otherwise built on exclusively. That older class's `get_areas()` raises
-    `KeyError: 1.0` on this exact land/ocean mask, and even where it doesn't outright
-    crash, using a different, independently-bugfixed SpectralMap implementation for
-    only the Kofman comparison would undermine the comparison itself. Instead, this
-    reuses only `build_earth_spectra`/`make_land_ocean_mask` (plain data helpers,
-    no SpectralMap dependency) and constructs the corrected `SpectralMap` (imported
-    at this module's top) with the identical arguments build_earth_spectralmap
-    itself uses.
+    or kofman2024_surface_map.build_spectralmap_from_modis() directly: both build
+    their map via `from starry.extensions.reflect_dev_dir import SpectralMap` /
+    `from starry.extensions.reflect_dev_dir.reflect import SpectralMap`, which
+    resolves (see that package's __init__.py) to the OLDER, un-corrected
+    `reflect.SpectralMap` -- not `reflect_corrections.SpectralMap`, the bugfixed
+    class this entire pipeline (Planet, compute_chunk, specular_flux, ...) is
+    otherwise built on exclusively. That older class's `get_areas()` raises
+    `KeyError: 1.0` on this exact land/ocean mask, and even where it doesn't
+    outright crash, using a different, independently-bugfixed SpectralMap
+    implementation for only the Kofman comparison would undermine the
+    comparison itself. Instead, this reuses only `build_earth_spectra`
+    (earth_kofman2024_reflection.py) and `load_map` (kofman2024_surface_map.py)
+    -- plain data helpers, no SpectralMap dependency -- and constructs the
+    corrected `SpectralMap` (imported at this module's top) directly.
     """
     if wav is None:
         cache = map_cache or HAMSTER_MAP_CACHE
@@ -990,13 +1019,20 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
             )
         wav = np.load(cache)["wav"]
 
-    from starry.extensions.reflect_dev_dir.earth_kofman2024_reflection import (
-        build_earth_spectra, make_land_ocean_mask,
-    )
+    from starry.extensions.reflect_dev_dir.earth_kofman2024_reflection import build_earth_spectra
+    from starry.extensions.reflect_dev_dir.kofman2024_surface_map import load_map
 
-    print(f"Building Kofman et al. (2024) 5-class surface map (ydeg={ydeg}, "
-          f"clouds={include_clouds}, snow={include_snow})...", flush=True)
-    land_mask = make_land_ocean_mask(nlat=91, nlon=144)
+    kofman_map_path = kofman_map_path or KOFMAN_SURFACE_MAP_CACHE
+    if not os.path.exists(kofman_map_path):
+        raise FileNotFoundError(
+            f"{kofman_map_path} not found. Run kofman2024_surface_map.py first to process "
+            f"the real MODIS MCD12C1/MOD10CM/NSIDC data into a cached surface map (see "
+            f"that script's --help; it also supports building straight from raw MODIS/"
+            f"NSIDC files), or pass kofman_map_path= at an existing cache."
+        )
+    land_fracs, snow_mask, map_image = load_map(kofman_map_path)
+    print(f"Building Kofman et al. (2024) 5-class surface map from real MODIS/NSIDC data "
+          f"({kofman_map_path}) (ydeg={ydeg}, snow={include_snow})...", flush=True)
     kofman_spectra = build_earth_spectra(wav)
 
     if smoothing is None:
@@ -1004,12 +1040,11 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
         # reference wavelength (scalar_wav=0.7um below) -- the sharp
         # land/ocean boundary this image carries is the dominant source of
         # ringing (snow caps are smooth low-frequency polar bands by
-        # comparison, and clouds are off by default -- see include_clouds's
-        # docstring), so tuning against it is representative of the map as
+        # comparison), so tuning against it is representative of the map as
         # a whole, the same way HAMSTER's fixed smoothing was tuned against
         # a handful of representative wavelength images rather than all 211.
         scalar_idx = int(np.argmin(np.abs(wav - 0.7)))
-        test_image = land_mask.copy()
+        test_image = map_image.copy()
         test_image[test_image == 1.0] = kofman_spectra["cont"][scalar_idx]
         test_image[test_image == 0.0] = kofman_spectra["ocean"][scalar_idx]
         print(f"  Finding minimal smoothing for ydeg={ydeg} at wav={wav[scalar_idx]:.3f} um...",
@@ -1020,22 +1055,41 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
               f"{smoothing_result['smoothing_ringing_free']}, converged="
               f"{smoothing_result['converged']})", flush=True)
 
+    # No cloud_id/cloud_spec and no snow_id passed to the constructor -- add_clouds and
+    # add_poles are earth.png-workflow-only methods (see docstring); real land cover and
+    # snow both come from MODIS/NSIDC data instead. Snow is injected directly into
+    # earth_map.map below, after construction.
     earth_map = SpectralMap(
-        map_image=land_mask.copy(),
+        map_image=map_image.copy(),
         wav=wav,
         cont_id=1.0, cont_spec=kofman_spectra["cont"],
         ocean_id=0.0, ocean_spec=kofman_spectra["ocean"],
-        cloud_id=2.0 if include_clouds else None,
-        cloud_spec=kofman_spectra["cloud"] if include_clouds else None,
-        cloud_dims=(30, 120), cloud_num=6,
-        snow_id=3.0 if include_snow else None,
-        snow_spec=kofman_spectra["snow"] if include_snow else None,
-        snow_dims=(10, 20, 10, 20),
         ydeg=ydeg, scalar_wav=0.7, smoothing=smoothing, roughness=0.0,
     )
+    if include_snow:
+        # Set snow_id/snow_spec directly (needed by _comp_scalarmap's per-wavelength
+        # `image[image == self.snow_id] = self.snow_spec[i]` substitution) and inject the
+        # REAL MOD10CM/NSIDC mask straight into earth_map.map. SpectralMap.__init__
+        # already flipped map_image (self.map = np.flipud(map_image)), so the real
+        # snow_mask (also "row 0 = North Pole", like map_image/land_fracs) needs the same
+        # flip to land on the right pixels -- matches kofman2024_surface_map.build_map_image's
+        # own snow_mask_for_injection pattern.
+        earth_map.snow_id = 3.0
+        earth_map.snow_spec = kofman_spectra["snow"]
+        snow_mask_flipped = np.flipud(snow_mask)
+        earth_map.map[snow_mask_flipped] = 3.0
+        print(f"  Injected {int(snow_mask_flipped.sum())} real MOD10CM/NSIDC snow/ice cells.",
+              flush=True)
+
     spec_map, scalar_map, *_ = earth_map.get_specmap(plot_scalar=False, return_map_only=False)
 
-    ocean_mask = 1.0 - land_mask  # make_land_ocean_mask: 1.0=land, 0.0=ocean
+    # Real per-pixel MODIS ocean fraction (continuous-valued, not thresholded to binary
+    # like map_image) -- same North-South flip needed to match starry.Map.load()'s row
+    # convention as map_image/snow_mask above (SpectralMap.__init__'s internal
+    # np.flipud(map_image)); confirmed empirically this session: un-flipped gave a +0.64
+    # row-wise correlation between albedo and ocean fraction (should be strongly
+    # negative), flipped gives -0.93.
+    ocean_mask = np.flipud(land_fracs["ocean"])
 
     other_spec = load_other_spectra()
     native_wav_um, native_flux = other_spec["prox_cen_muscles"][:, 0], other_spec["prox_cen_muscles"][:, 1]
