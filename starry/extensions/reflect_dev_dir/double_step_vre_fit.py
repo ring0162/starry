@@ -229,6 +229,10 @@ Usage
 
     # Parallelize across grid points (each fit is fully independent).
     python double_step_vre_fit.py --source rotational --run-full-grid --n-workers 6
+
+    # Fit the kofman-surface spectra instead of the (default) hamster ones --
+    # --data-dir alone does NOT select this; see load_rotational_grid's docstring.
+    python double_step_vre_fit.py --source rotational --rotation-mode tidally_locked --surface-model kofman
 """
 
 import argparse
@@ -259,6 +263,11 @@ SIGMA_FLOOR_REL = 1e-4  # sigma is clipped to at least this fraction of the data
                           # producing an (unphysically) infinitely-confident likelihood term
 SNR_FLOOR = 1e-6  # guards spectra/snr against division by an exact-zero SNR channel
 N_EXAMPLES_DEFAULT = 9
+
+# proxima_rotational_phase_grid.py writes a separate file per surface model (see
+# load_rotational_grid's docstring) -- --surface-model selects which one gets fit.
+SURFACE_MODELS = ["hamster", "kofman"]
+SURFACE_MODEL_DEFAULT = "hamster"
 
 SIGMA_MODES = ["unweighted", "constant-snr", "noise-model"]
 SIGMA_MODE_DEFAULT = "noise-model"
@@ -324,12 +333,30 @@ VRE_WAVELENGTH_PARAM_INDEX = {"double_step": 3}
 # Self-contained data loading (no `starry` import -- see module docstring)
 # ---------------------------------------------------------------------------
 def load_rotational_grid(rotation_mode, variant="glint_on", quantity="reflectance",
-                            data_dir=ROTATIONAL_DATA_DIR):
+                            data_dir=ROTATIONAL_DATA_DIR, surface_model=SURFACE_MODEL_DEFAULT):
     """
-    Load every proxima_rot_grid_{rotation_mode}_obl*.h5 file in `data_dir`,
-    pooling all (obliquity, inclination, theta_rot0) grid points into
-    parallel (n_points, nwav) `data`/`sigma_real` arrays plus per-point
-    metadata.
+    Load every proxima_rot_grid_{file_tag}_obl*.h5 file in `data_dir` for the
+    requested `surface_model`, pooling all (obliquity, inclination,
+    theta_rot0) grid points into parallel (n_points, nwav) `data`/
+    `sigma_real` arrays plus per-point metadata.
+
+    `file_tag` mirrors proxima_rotational_phase_grid.py's own naming exactly
+    (`file_tag = rotation_mode if surface_model == "hamster" else
+    f"{rotation_mode}_{surface_model}"`) -- e.g. a kofman run of
+    tidally_locked writes proxima_rot_grid_tidally_locked_kofman_obl*.h5,
+    NOT proxima_rot_grid_tidally_locked_obl*_kofman.h5, so the naive glob
+    `proxima_rot_grid_{rotation_mode}_obl*.h5` used before this fix would
+    have silently matched ONLY the hamster files and never even seen the
+    kofman ones sitting right next to them in the same directory (confirmed
+    directly: both a hamster and a kofman tidally_locked run for the same
+    obliquities exist in this pipeline's real output, and only 3 of the 9
+    tidally_locked files matched the old pattern) -- with no error and no
+    indication anything was excluded, exactly the "unclear which spectra
+    get used" ambiguity this fixes. Each loaded file's own `surface_model`
+    HDF5 attribute (written by proxima_rotational_phase_grid.py, ground
+    truth independent of the filename) is also checked against the
+    requested `surface_model`, so a manually-renamed or mistagged file
+    raises instead of silently mixing surface models into one fit.
 
     `sigma_real` is the pipeline's actual predicted noise for a single
     10-hour observation, derived from `snr_{variant}` (see module docstring
@@ -338,16 +365,25 @@ def load_rotational_grid(rotation_mode, variant="glint_on", quantity="reflectanc
     `--sigma-mode` actually uses it (see `compute_effective_sigma`) -- the
     other modes ignore it entirely.
     """
-    paths = sorted(glob.glob(os.path.join(data_dir, f"proxima_rot_grid_{rotation_mode}_obl*.h5")))
+    file_tag = rotation_mode if surface_model == "hamster" else f"{rotation_mode}_{surface_model}"
+    paths = sorted(glob.glob(os.path.join(data_dir, f"proxima_rot_grid_{file_tag}_obl*.h5")))
     if not paths:
         raise FileNotFoundError(
-            f"No proxima_rot_grid_{rotation_mode}_obl*.h5 files found in {data_dir}"
+            f"No proxima_rot_grid_{file_tag}_obl*.h5 files found in {data_dir} "
+            f"(rotation_mode={rotation_mode!r}, surface_model={surface_model!r})"
         )
 
     all_data, all_sigma, all_inc, all_obl, all_theta = [], [], [], [], []
     wav = None
     for path in paths:
         with h5py.File(path, "r") as f:
+            file_surface_model = f.attrs.get("surface_model")
+            if file_surface_model is not None and file_surface_model != surface_model:
+                raise ValueError(
+                    f"{path} is tagged surface_model={file_surface_model!r} in its own HDF5 "
+                    f"attrs, but surface_model={surface_model!r} was requested -- filename "
+                    f"and file contents disagree, refusing to pool it in."
+                )
             if wav is None:
                 wav = f["wav_um"][:]
             elif not np.allclose(wav, f["wav_um"][:]):
@@ -374,7 +410,7 @@ def load_rotational_grid(rotation_mode, variant="glint_on", quantity="reflectanc
             all_inc.append(np.repeat(inclination_deg, n_phases))
             all_obl.append(np.full(n_inc * n_phases, obl))
             all_theta.append(np.tile(theta_rot0_deg, n_inc))
-        print(f"  loaded {path} (obliquity={obl} deg)", flush=True)
+        print(f"  loaded {path} (obliquity={obl} deg, surface_model={surface_model})", flush=True)
 
     return dict(
         wav=wav,
@@ -955,13 +991,30 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
          dlogz=DLOGZ_DEFAULT, texp_hr=10.0, run_full_grid=False, max_fits=None,
          n_examples=N_EXAMPLES_DEFAULT, n_workers=1, seed=0, model_name=MODEL_DEFAULT,
          sigma_mode=SIGMA_MODE_DEFAULT, target_snr=TARGET_SNR_DEFAULT,
-         n_repeat=N_REPEAT_DEFAULT, compare_modes=False, compute_loo=False):
+         n_repeat=N_REPEAT_DEFAULT, compare_modes=False, compute_loo=False,
+         surface_model=SURFACE_MODEL_DEFAULT):
     out_dir = out_dir or VRE_FIT_OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     model = MODEL_REGISTRY[model_name]
 
-    print(f"Loading {source} grid (variant={variant}, quantity={quantity})...", flush=True)
+    print(f"Loading {source} grid (variant={variant}, quantity={quantity}, "
+          f"surface_model={surface_model})...", flush=True)
     if source == "orbital":
+        if surface_model != "hamster":
+            # proxima_phase_grid.py's orbital writer doesn't tag surface_model in either
+            # the filename (always proxima_grid_obl{X}.h5, unlike the rotational writer's
+            # {rotation_mode}_{surface_model} file_tag) or an HDF5 attr -- there is no
+            # ground truth to select or validate against here, so a kofman orbital run
+            # would silently load whatever happens to be on disk (hamster or kofman,
+            # whichever was written last) rather than what was actually requested.
+            # Refusing is safer than guessing.
+            raise ValueError(
+                f"--surface-model={surface_model!r} is not supported for --source=orbital: "
+                f"proxima_phase_grid.py's orbital output doesn't distinguish surface models "
+                f"in the filename or file attrs (unlike the rotational grid), so there's no "
+                f"reliable way to select or validate which one is on disk. Use "
+                f"--source=rotational, or extend proxima_phase_grid.py's file naming first."
+            )
         data_dir = data_dir or ORBITAL_DATA_DIR
         data_dict = load_orbital_grid(variant=variant, quantity=quantity, data_dir=data_dir,
                                         texp_hr=texp_hr)
@@ -969,8 +1022,9 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     elif source == "rotational":
         data_dir = data_dir or ROTATIONAL_DATA_DIR
         data_dict = load_rotational_grid(rotation_mode, variant=variant, quantity=quantity,
-                                            data_dir=data_dir)
-        tag_base = f"rotational_{rotation_mode}_{variant}_{quantity}"
+                                            data_dir=data_dir, surface_model=surface_model)
+        surf_tag = "" if surface_model == "hamster" else f"_{surface_model}"
+        tag_base = f"rotational_{rotation_mode}{surf_tag}_{variant}_{quantity}"
     else:
         raise ValueError(f"Unknown source: {source!r}")
 
@@ -1125,6 +1179,16 @@ if __name__ == "__main__":
         default="tidally_locked", help="Only used when --source=rotational.",
     )
     parser.add_argument(
+        "--surface-model", choices=SURFACE_MODELS, default=SURFACE_MODEL_DEFAULT,
+        help="Which surface map the loaded spectra were simulated with -- 'hamster' (Roccetti "
+             f"et al. 2024 hyperspectral Earth albedo) or 'kofman' (Kofman et al. 2024 5-class "
+             f"model), matching proxima_rotational_phase_grid.py's own --surface-model. Default "
+             f"'{SURFACE_MODEL_DEFAULT}'. Only used when --source=rotational -- both surface "
+             f"models' files can live in the same --data-dir (proxima_rot_grid_{{rotation_mode}}"
+             f"_obl*.h5 for hamster, proxima_rot_grid_{{rotation_mode}}_kofman_obl*.h5 for "
+             f"kofman), so this is what actually selects between them rather than --data-dir.",
+    )
+    parser.add_argument(
         "--texp-hr", type=float, default=10.0,
         help="Only used when --source=orbital: exposure-smeared texp closest to this many "
              "hours (default 10, matching the rotational grid's fixed 10-hour co-add).",
@@ -1212,4 +1276,4 @@ if __name__ == "__main__":
          n_workers=args.n_workers, seed=args.seed, model_name=args.model,
          sigma_mode=args.sigma_mode, target_snr=args.target_snr,
          n_repeat=args.n_repeat, compare_modes=args.compare_sigma_modes,
-         compute_loo=args.compute_loo)
+         compute_loo=args.compute_loo, surface_model=args.surface_model)
