@@ -278,18 +278,54 @@ N_REPEAT_DEFAULT = 1.0  # noise-model mode: 1 = the real single-10hr-observation
 
 
 # ---------------------------------------------------------------------------
-# Model registry -- the double-step model is the only one implemented, but every
-# fit/plot/table function below takes a `Model` rather than assuming this one, so a
-# second parameterization ("other parameterizations, to be defined" per this session's
-# design discussion) can be added here without touching anything else.
+# Model registry -- every fit/plot/table function below takes a `Model` rather than
+# assuming double_step specifically, so additional parameterizations ("other
+# parameterizations, to be defined" per this session's original design discussion) can
+# be registered here without touching anything else. Four are registered:
+#
+#   double_step     The original hard 3-level, 2-break step (see module docstring).
+#   poly            An Nth-order polynomial in normalized wavelength -- no feature at
+#                    all, a pure smooth-continuum baseline for comparison.
+#   poly_step       poly + a 2-parameter (location, size) hard step discontinuity on
+#                    top of it -- a single feature, but still perfectly sharp.
+#   poly_heaviside  poly + a 3-parameter (location, steepness, size) SMOOTH logistic
+#                    step (Brandt 2014's form: b / (1 + exp(smooth*(edge_loc-wav)))) --
+#                    the only one of the four whose feature isn't a hard discontinuity,
+#                    letting the sampler itself infer how sharp/gradual the transition
+#                    actually is via the `smooth` parameter instead of assuming either
+#                    extreme.
+#
+# poly/poly_step/poly_heaviside all share an Nth-order polynomial baseline (`--poly-
+# order`, default POLY_ORDER_DEFAULT) fit in NORMALIZED wavelength x = (wav - wav.min())
+# / (wav.max() - wav.min()) in [0, 1] -- not raw wav in um -- so coefficients stay
+# well-scaled regardless of order (raw wav**order would blow up/underflow for high
+# order against a sub-3-um-scale wavelength grid) and are directly comparable to
+# double_step's R-level scale via the shared r_min/r_max prior bounds. Coefficient c0
+# is literally the model's value at wav=wav.min() (x=0), so it plays the same role/
+# scale as double_step's R1 and gets the same Uniform(r_min, r_max) prior; higher-order
+# coefficients (and the step-size/`b` terms below) are signed slope/curvature/step
+# contributions on top of that baseline, so they get Uniform(-span, span), span =
+# r_max - r_min -- see `_poly_coeff_prior` (shared by all three, not reimplemented per
+# model). Comparing these against double_step (or each other) via AIC/BIC/logZ/
+# --compute-loo's LOO/WAIC (see "Model comparison metrics" above) is the actual point
+# of registering them -- run this script once per --model choice against the same
+# --sigma-mode/grid and read model_comparison_summary.csv.
 # ---------------------------------------------------------------------------
 class Model:
-    def __init__(self, name, param_names, model_fn, prior_transform_fn):
+    def __init__(self, name, param_names, model_fn, prior_transform_fn,
+                   vre_wavelength_param_index=None):
         self.name = name
         self.param_names = param_names
         self.model_fn = model_fn  # (theta, wav) -> model spectrum
         self.prior_transform_fn = prior_transform_fn  # (wav_min, wav_max, r_min, r_max) -> u -> theta
         self.ndim = len(param_names)
+        # Index into param_names of this model's "feature wavelength" (double_step's
+        # lam1, poly_step's step_loc, poly_heaviside's edge_loc) -- None for models with
+        # no such parameter (plain poly). Plotted by plot_vre_wavelength_vs_grid and
+        # plot_example_fits; an instance attribute (not a separate name-keyed dict)
+        # specifically so order-parametrized models (whose `name` varies, e.g.
+        # "poly3_step" vs "poly5_step") don't need one dict entry per order.
+        self.vre_wavelength_param_index = vre_wavelength_param_index
 
 
 def _double_step_model_fn(theta, wav):
@@ -316,17 +352,130 @@ def _double_step_prior_transform_fn(wav_min, wav_max, r_min, r_max):
     return prior_transform
 
 
+POLY_ORDER_DEFAULT = 3  # --poly-order: only used by poly/poly_step/poly_heaviside
+SMOOTH_MIN_DEFAULT = 1.0  # poly_heaviside `smooth` prior lower bound (1/um) -- a very
+                            # gradual logistic, e-folding width ~1um, spanning most of
+                            # a typical ~0.4-2.5um grid
+SMOOTH_MAX_DEFAULT = 500.0  # poly_heaviside `smooth` prior upper bound (1/um) -- a very
+                              # sharp logistic, e-folding width ~2nm, effectively a hard
+                              # step at this pipeline's wavelength resolution. Fixed
+                              # constants, not CLI flags, like double_step's r_min/r_max
+                              # -- edit here to widen/narrow if a fit runs into either
+                              # edge of this range.
+
+
+def _poly_baseline(coeffs, wav):
+    """sum_i coeffs[i] * x**i, x = (wav - wav.min())/(wav.max() - wav.min()) in [0, 1]
+    -- shared by all three poly-based models' model_fn (see registry comment above)."""
+    x = (wav - wav.min()) / (wav.max() - wav.min())
+    return np.polyval(np.asarray(coeffs)[::-1], x)
+
+
+def _poly_coeff_prior(u_poly, r_min, r_max):
+    """c0 ~ Uniform(r_min, r_max) (the model's value at wav.min(), same role as
+    double_step's R1); c1..cN ~ Uniform(-span, span), span = r_max - r_min (signed
+    slope/curvature terms) -- shared by all three poly-based models' prior_transform_fn."""
+    span = r_max - r_min
+    theta = np.empty(len(u_poly))
+    theta[0] = r_min + u_poly[0] * span
+    theta[1:] = -span + u_poly[1:] * (2.0 * span)
+    return theta
+
+
+def _make_poly_model(order):
+    """Nth-order polynomial, no feature -- a pure smooth-continuum baseline to compare
+    double_step/poly_step/poly_heaviside against (does the data actually need a
+    feature at all, beyond whatever curvature a plain polynomial already captures?)."""
+    param_names = [f"c{i}" for i in range(order + 1)]
+
+    def model_fn(theta, wav):
+        return _poly_baseline(theta, wav)
+
+    def prior_transform_fn(wav_min, wav_max, r_min, r_max):
+        def prior_transform(u):
+            return _poly_coeff_prior(u, r_min, r_max)
+        return prior_transform
+
+    return Model(f"poly{order}", param_names, model_fn, prior_transform_fn)
+
+
+def _make_poly_step_model(order):
+    """poly + a 2-parameter (step_loc, step_size) hard step: reflectance = poly(x) +
+    step_size * (wav >= step_loc) -- a single sharp feature on a smooth continuum,
+    simpler than double_step's full 3-level/2-break shape."""
+    param_names = [f"c{i}" for i in range(order + 1)] + ["step_loc", "step_size"]
+
+    def model_fn(theta, wav):
+        coeffs, step_loc, step_size = theta[:order + 1], theta[order + 1], theta[order + 2]
+        return _poly_baseline(coeffs, wav) + step_size * (wav >= step_loc)
+
+    def prior_transform_fn(wav_min, wav_max, r_min, r_max):
+        span = r_max - r_min
+        def prior_transform(u):
+            theta = np.empty(order + 3)
+            theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
+            theta[order + 1] = wav_min + u[order + 1] * (wav_max - wav_min)  # step_loc
+            theta[order + 2] = -span + u[order + 2] * (2.0 * span)  # step_size, signed
+            return theta
+        return prior_transform
+
+    return Model(f"poly{order}_step", param_names, model_fn, prior_transform_fn,
+                   vre_wavelength_param_index=order + 1)
+
+
+def _make_poly_heaviside_model(order):
+    """poly + a 3-parameter SMOOTH logistic step (Brandt 2014): reflectance = poly(x) +
+    b / (1 + exp(smooth * (edge_loc - wav))) -- the only registered model whose feature
+    isn't a hard discontinuity; `smooth` lets the sampler infer the transition's actual
+    sharpness (bounded [SMOOTH_MIN_DEFAULT, SMOOTH_MAX_DEFAULT]) instead of assuming a
+    perfectly sharp (poly_step, double_step) or perfectly absent (poly) edge."""
+    param_names = [f"c{i}" for i in range(order + 1)] + ["edge_loc", "smooth", "b"]
+
+    def model_fn(theta, wav):
+        coeffs = theta[:order + 1]
+        edge_loc, smooth, b = theta[order + 1], theta[order + 2], theta[order + 3]
+        # exp's argument legitimately reaches ~1000 at SMOOTH_MAX_DEFAULT*wav_span --
+        # np.exp correctly returns inf there (b/(1+inf) -> 0, the correct far-side
+        # limit), but raises a RuntimeWarning every call. The clip below covers the
+        # clean prior-transform path; np.errstate is the unconditional backstop for
+        # dynesty's own internal (batched/vectorized) evaluation paths, where the
+        # argument's exact provenance isn't in this function's control -- either way
+        # the numerical result at the clipped/overflowed limit is already exact.
+        with np.errstate(over="ignore"):
+            exponent = np.clip(smooth * (edge_loc - wav), -700.0, 700.0)
+            heaviside = b / (1.0 + np.exp(exponent))
+        return _poly_baseline(coeffs, wav) + heaviside
+
+    def prior_transform_fn(wav_min, wav_max, r_min, r_max):
+        span = r_max - r_min
+        def prior_transform(u):
+            theta = np.empty(order + 4)
+            theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
+            theta[order + 1] = wav_min + u[order + 1] * (wav_max - wav_min)  # edge_loc
+            theta[order + 2] = SMOOTH_MIN_DEFAULT + u[order + 2] * (
+                SMOOTH_MAX_DEFAULT - SMOOTH_MIN_DEFAULT
+            )  # smooth
+            theta[order + 3] = -span + u[order + 3] * (2.0 * span)  # b, signed
+            return theta
+        return prior_transform
+
+    return Model(f"poly{order}_heaviside", param_names, model_fn, prior_transform_fn,
+                   vre_wavelength_param_index=order + 1)
+
+
 MODEL_REGISTRY = {
-    "double_step": Model(
+    # Every entry is a poly_order -> Model factory (even double_step, which ignores the
+    # argument) so main() has one uniform call path regardless of whether the model's
+    # shape depends on --poly-order.
+    "double_step": lambda poly_order: Model(
         "double_step", ["R1", "R2", "R3", "lam1", "dlam"],
-        _double_step_model_fn, _double_step_prior_transform_fn,
+        _double_step_model_fn, _double_step_prior_transform_fn, vre_wavelength_param_index=3,
     ),
+    "poly": _make_poly_model,
+    "poly_step": _make_poly_step_model,
+    "poly_heaviside": _make_poly_heaviside_model,
 }
 MODEL_DEFAULT = "double_step"
-# Index into param_names of the "transition wavelength" plotted by
-# plot_vre_wavelength_vs_grid -- specific to models that have one; only meaningful for
-# double_step (lam1) today.
-VRE_WAVELENGTH_PARAM_INDEX = {"double_step": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -773,12 +922,13 @@ def plot_example_fits(model, wav, data_dict, indices, results, save_path,
         ax.errorbar(wav, data_row, yerr=res["sigma_used"], fmt=".", color="0.5", ms=3,
                      lw=0.6, alpha=0.6, label="data")
         ax.plot(wav, model_at_median, color="C3", lw=1.5, label="median fit")
-        vre_idx = VRE_WAVELENGTH_PARAM_INDEX.get(model.name)
-        if vre_idx is not None and "dlam" in model.param_names:
+        vre_idx = model.vre_wavelength_param_index
+        if vre_idx is not None:
             lam1 = res["median"][vre_idx]
-            lam2 = lam1 + res["median"][model.param_names.index("dlam")]
-            for lam in (lam1, lam2):
-                ax.axvline(lam, color="0.3", ls="--", lw=0.7)
+            ax.axvline(lam1, color="0.3", ls="--", lw=0.7)
+            if "dlam" in model.param_names:  # double_step has a second break, lam1+dlam
+                lam2 = lam1 + res["median"][model.param_names.index("dlam")]
+                ax.axvline(lam2, color="0.3", ls="--", lw=0.7)
         obl = data_dict["obliquity_deg"][idx]
         inc = data_dict["inclination_deg"][idx]
         phase = data_dict["phase_label"][idx]
@@ -802,9 +952,10 @@ def plot_example_fits(model, wav, data_dict, indices, results, save_path,
 
 
 def plot_vre_wavelength_vs_grid(model, data_dict, indices, results, save_path):
-    """(b) The model's "VRE wavelength" parameter (lam1, for double_step) with error
-    bars, as a function of phase, one panel per obliquity, one color per inclination."""
-    vre_idx = VRE_WAVELENGTH_PARAM_INDEX.get(model.name)
+    """(b) The model's "feature wavelength" parameter (lam1/step_loc/edge_loc,
+    model-dependent) with error bars, as a function of phase, one panel per obliquity,
+    one color per inclination."""
+    vre_idx = model.vre_wavelength_param_index
     if vre_idx is None:
         print(f"  (skipping VRE-wavelength plot -- model {model.name!r} has no "
               f"registered VRE-wavelength parameter)", flush=True)
@@ -992,10 +1143,13 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
          n_examples=N_EXAMPLES_DEFAULT, n_workers=1, seed=0, model_name=MODEL_DEFAULT,
          sigma_mode=SIGMA_MODE_DEFAULT, target_snr=TARGET_SNR_DEFAULT,
          n_repeat=N_REPEAT_DEFAULT, compare_modes=False, compute_loo=False,
-         surface_model=SURFACE_MODEL_DEFAULT):
+         surface_model=SURFACE_MODEL_DEFAULT, poly_order=POLY_ORDER_DEFAULT):
     out_dir = out_dir or VRE_FIT_OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
-    model = MODEL_REGISTRY[model_name]
+    model = MODEL_REGISTRY[model_name](poly_order)
+    if model_name == "double_step" and poly_order != POLY_ORDER_DEFAULT:
+        print(f"  (--poly-order={poly_order} has no effect on --model=double_step, "
+              f"only poly/poly_step/poly_heaviside)", flush=True)
 
     print(f"Loading {source} grid (variant={variant}, quantity={quantity}, "
           f"surface_model={surface_model})...", flush=True)
@@ -1225,8 +1379,17 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0, help="Base random seed (reproducibility).")
     parser.add_argument(
         "--model", choices=list(MODEL_REGISTRY.keys()), default=MODEL_DEFAULT,
-        help="Which parameterization to fit. Only 'double_step' is implemented today -- "
-             "see the module-level MODEL_REGISTRY to add others for comparison.",
+        help="Which parameterization to fit: 'double_step' (hard 3-level/2-break step), "
+             "'poly' (Nth-order polynomial, no feature), 'poly_step' (poly + a hard "
+             "2-param step), or 'poly_heaviside' (poly + a smooth 3-param logistic "
+             "step, Brandt 2014's form). See the module-level MODEL_REGISTRY comment "
+             "for the full comparison; run once per --model against the same grid/"
+             "--sigma-mode and compare model_comparison_summary.csv rows.",
+    )
+    parser.add_argument(
+        "--poly-order", type=int, default=POLY_ORDER_DEFAULT,
+        help="Polynomial order for --model=poly/poly_step/poly_heaviside (ignored for "
+             f"double_step). Default {POLY_ORDER_DEFAULT}.",
     )
     parser.add_argument(
         "--sigma-mode", choices=SIGMA_MODES, default=SIGMA_MODE_DEFAULT,
@@ -1276,4 +1439,5 @@ if __name__ == "__main__":
          n_workers=args.n_workers, seed=args.seed, model_name=args.model,
          sigma_mode=args.sigma_mode, target_snr=args.target_snr,
          n_repeat=args.n_repeat, compare_modes=args.compare_sigma_modes,
-         compute_loo=args.compute_loo, surface_model=args.surface_model)
+         compute_loo=args.compute_loo, surface_model=args.surface_model,
+         poly_order=args.poly_order)
