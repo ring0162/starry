@@ -73,18 +73,28 @@ essentially no spectral feature is ever significant enough to move the fit.
                   actually constrained by the data's real features". N
                   comes from one of two places (see `resolve_n_repeat`):
                     - `--n-repeat`: a FIXED N, used as-is.
-                    - `--min-snr` (default 5, used whenever --n-repeat is
-                      NOT given): auto-solves for the SMALLEST integer N
-                      such that the WORST per-pixel native (N=1) SNR across
-                      the fit's wavelength range reaches at least this
-                      value -- the single noisiest channel sets N, not the
-                      average, so every pixel used in the fit genuinely
-                      meets the threshold. N is resolved PER SPECTRUM (a
-                      noisier geometry/phase needs more repeats for the
-                      same floor), reported as `n_repeat_used` in the
-                      results table and plotted in the (c) diagnostics
-                      panel. The real single-10hr-observation noise
-                      (N=1, unscaled) is `--n-repeat 1`, not the default.
+                    - `--min-snr`/`--min-snr-wav` (defaults 5 and 0.7um,
+                      used whenever --n-repeat is NOT given): auto-solves
+                      for the SMALLEST integer N such that the native
+                      (N=1) SNR AT --min-snr-wav (snapped to the nearest
+                      grid pixel) reaches at least --min-snr. Anchored to
+                      ONE representative wavelength, not the worst pixel
+                      across the whole fit range -- an earlier version
+                      used the range-wide worst pixel, but on the full
+                      simulated band that pixel is the near-unobservable
+                      deep-blue edge (native SNR~0.02, confirmed
+                      directly), forcing N~40000 and over-constraining
+                      every other wavelength; combine with --wav-min/
+                      --wav-max if a hard SNR floor across a specific
+                      sub-range (not a single point) is what's actually
+                      wanted. N is resolved PER SPECTRUM (a noisier
+                      geometry/phase needs more repeats for the same
+                      floor), reported as `n_repeat_used`/
+                      `native_snr_at_ref`/`achieved_snr_at_ref`/
+                      `ref_wav_used` in the results table and plotted in
+                      the (c) diagnostics panel. The real single-10hr-
+                      observation noise (N=1, unscaled) is
+                      `--n-repeat 1`, not the default.
 
 Whichever mode picks a single constant (unweighted, and implicitly the
 reference point of constant-snr) needs that constant scaled to the data's
@@ -159,12 +169,25 @@ Restricting the fit to a wavelength sub-range
 --------------------------------------------------
 `--wav-min`/`--wav-max` (um) restrict every stage -- model fitting, prior
 bounds (r_max is computed from only the kept wavelength range's data),
-and (for noise-model) the --min-snr N-solve, which only sees the same
-restricted pixels -- to a sub-range of whatever the grid actually
-simulated. Applied once, right after loading, so it's identical regardless
-of --source/--model. The output tag reflects the restriction (e.g.
-`_wav0.7-1.5`) so a restricted run's outputs never collide with a
-full-range run's.
+and (for noise-model) --min-snr-wav's nearest-pixel snap, which can only
+match a pixel still inside the restricted range -- to a sub-range of
+whatever the grid actually simulated. Applied once, right after loading,
+so it's identical regardless of --source/--model. The output tag reflects
+the restriction (e.g. `_wav0.7-1.5`) so a restricted run's outputs never
+collide with a full-range run's.
+
+Step-wavelength console output for step-shaped models
+-----------------------------------------------------------
+Each "fit complete" line printed during --run-full-grid also reports the
+step feature's wavelength location(s) at that fit's median parameters
+(`model.vre_wavelength_param_index` -- double_step's lam1 and lam1+dlam,
+poly_step's step_loc, poly_heaviside's edge_loc), via
+`_step_wavelengths_str` -- empty for models with no such parameter (plain
+poly). Same mechanism `--compare-sigma-modes`'s per-mode print and
+plot_example_fits/plot_vre_wavelength_vs_grid already use, so a future
+step-shaped model gets this automatically just by registering
+`vre_wavelength_param_index`, not by name-matching double_step/poly_step/
+poly_heaviside specifically.
 
 Model comparison metrics (AIC/BIC/logZ/PSIS-LOO/WAIC)
 -----------------------------------------------------------
@@ -316,10 +339,13 @@ N_REPEAT_DEFAULT = None  # noise-model mode: None (the default) auto-solves for 
                            # smallest N via --min-snr (see resolve_n_repeat) -- pass an
                            # explicit --n-repeat to use a fixed N instead, which disables
                            # the auto min-SNR solve entirely.
-MIN_SNR_DEFAULT = 5.0  # noise-model mode: only used when --n-repeat is not given --
-                         # the minimum per-pixel SNR required, after N-fold coaddition,
-                         # at EVERY wavelength point used in the fit (the worst channel
-                         # sets N, not the average) -- see resolve_n_repeat.
+MIN_SNR_DEFAULT = 5.0  # noise-model mode: only used when --n-repeat is not given -- the
+                         # SNR required, after N-fold coaddition, AT --min-snr-wav (not
+                         # across the whole range) -- see resolve_n_repeat.
+MIN_SNR_WAV_DEFAULT = 0.7  # noise-model mode: the reference wavelength (um) --min-snr
+                             # is enforced at -- matches this pipeline's scalar_wav
+                             # convention elsewhere (e.g. the removed constant-error
+                             # sigma-mode's own default reference wavelength).
 
 
 # ---------------------------------------------------------------------------
@@ -697,38 +723,45 @@ def load_orbital_grid(variant="glint_on", quantity="reflectance", data_dir=ORBIT
 # ---------------------------------------------------------------------------
 # Likelihood, and the three --sigma-mode choices
 # ---------------------------------------------------------------------------
-def resolve_n_repeat(data_row, sigma_real_row, n_repeat, min_snr):
+def resolve_n_repeat(wav, data_row, sigma_real_row, n_repeat, min_snr, min_snr_wav):
     """
     Resolves `noise-model`'s N (sigma = sigma_real/sqrt(N), as if N independent 10-hour
     observations were coadded). If `n_repeat` is given explicitly (not None), it's used
-    as-is -- this function still computes the native/achieved SNR for reporting. If
-    `n_repeat` is None, auto-solves for the SMALLEST integer N such that the WORST
-    per-pixel native (N=1, i.e. the real single-observation) SNR across `data_row`'s
-    wavelength range reaches at least `min_snr`:
+    as-is -- this function still computes the native/achieved SNR at `min_snr_wav` for
+    reporting. If `n_repeat` is None, auto-solves for the SMALLEST integer N such that
+    the native (N=1, real single-observation) SNR AT THE SINGLE WAVELENGTH `min_snr_wav`
+    (um; snapped to the nearest actual grid pixel in `wav`) reaches at least `min_snr`:
 
-        native_snr(wav) = |data(wav)| / sigma_real(wav)          (N=1 SNR, per pixel)
-        SNR after N coadds = native_snr(wav) * sqrt(N)
-        want: min_wav[ native_snr(wav) * sqrt(N) ] >= min_snr
-        =>    N >= (min_snr / min_wav[native_snr(wav)]) ** 2
+        native_snr_at_ref = |data(ref)| / sigma_real(ref)     (N=1 SNR at min_snr_wav)
+        want: native_snr_at_ref * sqrt(N) >= min_snr
+        =>    N = ceil((min_snr / native_snr_at_ref) ** 2)
 
-    i.e. the SINGLE WORST wavelength pixel in the fit range sets N, not the average --
-    exactly what "SNR >= min_snr across all spectral pixels" requires. `data_row`/
-    `sigma_real_row` should already be restricted to whatever wavelength range is
-    actually being fit (--wav-min/--wav-max), since that range determines which pixel is
-    worst. Returns (n_repeat_used, achieved_min_snr, native_min_snr) -- `achieved_min_snr`
-    can exceed `min_snr` slightly since N is rounded up to an integer.
+    This anchors N to ONE representative wavelength rather than the worst pixel in the
+    whole fit range -- an earlier version used the range-wide worst pixel, but on the
+    full simulated band that pixel is the near-unobservable deep-blue edge (native
+    SNR~0.02, confirmed directly against real data), forcing N~40000 and over-
+    constraining every other wavelength. Anchoring at a sensible reference wavelength
+    (default 0.7um) avoids that failure mode entirely, at the cost of no longer
+    guaranteeing every pixel individually clears `min_snr` -- combine with --wav-min/
+    --wav-max if a hard floor across a sub-range is what's actually wanted. Returns
+    (n_repeat_used, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used) -- ref_wav_used
+    is the actual grid wavelength `min_snr_wav` snapped to (may differ slightly from the
+    requested value); achieved_snr_at_ref can exceed `min_snr` slightly since N is
+    rounded up to an integer.
     """
-    native_snr = np.abs(data_row) / np.clip(sigma_real_row, 1e-30, None)
-    native_min_snr = float(np.min(native_snr))
+    i_ref = int(np.argmin(np.abs(wav - min_snr_wav)))
+    ref_wav_used = float(wav[i_ref])
+    native_snr_at_ref = float(np.abs(data_row[i_ref]) / max(float(sigma_real_row[i_ref]), 1e-30))
     if n_repeat is None:
-        if native_min_snr <= 0:
+        if native_snr_at_ref <= 0:
             raise ValueError(
-                "native SNR is zero across the fit's wavelength range -- can't solve "
-                "for N via --min-snr; pass --n-repeat explicitly instead."
+                f"native SNR at min_snr_wav={ref_wav_used:g}um is zero -- can't solve for "
+                f"N via --min-snr; pick a different --min-snr-wav or pass --n-repeat "
+                f"explicitly instead."
             )
-        n_repeat = max(1, int(np.ceil((min_snr / native_min_snr) ** 2)))
-    achieved_min_snr = native_min_snr * np.sqrt(n_repeat)
-    return n_repeat, achieved_min_snr, native_min_snr
+        n_repeat = max(1, int(np.ceil((min_snr / native_snr_at_ref) ** 2)))
+    achieved_snr_at_ref = native_snr_at_ref * np.sqrt(n_repeat)
+    return n_repeat, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used
 
 
 
@@ -881,14 +914,15 @@ def fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max, n_live=N_LIV
 def _fit_one_index(args):
     """multiprocessing.Pool-friendly wrapper: unpack args, fit, return (index, result-without-model)."""
     (idx, model, wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
-      n_repeat_used, achieved_min_snr, native_min_snr) = args
+      n_repeat_used, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used) = args
     result = fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max,
                                  n_live=n_live, dlogz=dlogz, seed=seed, return_model=False,
                                  compute_loo=compute_loo)
     if n_repeat_used is not None:
         result["n_repeat_used"] = n_repeat_used
-        result["achieved_min_snr"] = achieved_min_snr
-        result["native_min_snr"] = native_min_snr
+        result["achieved_snr_at_ref"] = achieved_snr_at_ref
+        result["native_snr_at_ref"] = native_snr_at_ref
+        result["ref_wav_used"] = ref_wav_used
     return idx, result
 
 
@@ -899,7 +933,7 @@ LOO_WAIC_FIELDS = ["elpd_loo", "se_loo", "p_loo", "max_pareto_k", "n_bad_pareto_
                     "elpd_waic", "se_waic", "p_waic"]
 
 
-N_REPEAT_FIELDS = ["n_repeat_used", "achieved_min_snr", "native_min_snr"]
+N_REPEAT_FIELDS = ["n_repeat_used", "achieved_snr_at_ref", "native_snr_at_ref", "ref_wav_used"]
 
 
 def write_results_table(path, model, data_dict, indices, results):
@@ -1164,8 +1198,8 @@ def plot_fit_diagnostics(results, save_path):
 # spectrum, without committing to a full grid run)
 # ---------------------------------------------------------------------------
 def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, target_snr,
-                           n_repeat, min_snr, n_live, dlogz, seed, out_dir, tag, point_desc="",
-                           compute_loo=False):
+                           n_repeat, min_snr, min_snr_wav, n_live, dlogz, seed, out_dir, tag,
+                           point_desc="", compute_loo=False):
     """
     Fit ONE representative spectrum under all three --sigma-mode choices,
     side by side: plots data+fit for each mode, and writes a small summary
@@ -1174,8 +1208,8 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
     PSIS-LOO/WAIC if compute_loo) for direct comparison. noise-model's N is
     resolved once here via resolve_n_repeat (see its docstring).
     """
-    n_repeat_used, achieved_min_snr, native_min_snr = resolve_n_repeat(
-        data_row, sigma_real_row, n_repeat, min_snr
+    n_repeat_used, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used = resolve_n_repeat(
+        wav, data_row, sigma_real_row, n_repeat, min_snr, min_snr_wav
     )
     mode_kwargs = [
         ("unweighted", dict()),
@@ -1191,11 +1225,14 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
         results[mode] = res
         loo_str = f", elpd_loo={res['elpd_loo']:.2f} (max k={res['max_pareto_k']:.2f})" \
             if compute_loo else ""
-        n_str = (f", N={n_repeat_used} (native min SNR={native_min_snr:.2f}, achieved="
-                  f"{achieved_min_snr:.2f})") if mode == "noise-model" else ""
+        n_str = (f", N={n_repeat_used} (native SNR at {ref_wav_used:g}um="
+                  f"{native_snr_at_ref:.2f}, achieved={achieved_snr_at_ref:.2f})") \
+            if mode == "noise-model" else ""
+        step_str = _step_wavelengths_str(model, res)
         print(f"    -> reduced_chi2={res['reduced_chi2']:.3f}, rms_residual="
               f"{res['rms_residual']:.4g}, logZ={res['logz']:.2f}, aic={res['aic']:.1f}, "
-              f"bic={res['bic']:.1f}{loo_str}{n_str}, wall_time={res['wall_time']:.1f}s",
+              f"bic={res['bic']:.1f}{loo_str}{n_str}{step_str}, "
+              f"wall_time={res['wall_time']:.1f}s",
               flush=True)
 
     fig, axs = plt.subplots(1, len(mode_kwargs), figsize=(5 * len(mode_kwargs), 4.5), sharex=True)
@@ -1225,7 +1262,7 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
     table_path = os.path.join(out_dir, f"double_step_vre_fit_{tag}_sigma_mode_comparison.csv")
     fieldnames = (["sigma_mode"] + [f"{name}_median" for name in model.param_names]
                     + ["reduced_chi2", "rms_residual", "aic", "bic", "logz", "logzerr",
-                        "wall_time_s", "n_repeat_used", "achieved_min_snr", "native_min_snr"])
+                        "wall_time_s"] + N_REPEAT_FIELDS)
     if compute_loo:
         fieldnames += LOO_WAIC_FIELDS
     with open(table_path, "w", newline="") as fh:
@@ -1237,8 +1274,9 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
                    "rms_residual": res["rms_residual"], "aic": res["aic"], "bic": res["bic"],
                    "logz": res["logz"], "logzerr": res["logzerr"], "wall_time_s": res["wall_time"],
                    "n_repeat_used": n_repeat_used if mode == "noise-model" else "",
-                   "achieved_min_snr": achieved_min_snr if mode == "noise-model" else "",
-                   "native_min_snr": native_min_snr if mode == "noise-model" else ""}
+                   "achieved_snr_at_ref": achieved_snr_at_ref if mode == "noise-model" else "",
+                   "native_snr_at_ref": native_snr_at_ref if mode == "noise-model" else "",
+                   "ref_wav_used": ref_wav_used if mode == "noise-model" else ""}
             if compute_loo:
                 row.update({k: res[k] for k in LOO_WAIC_FIELDS})
             for i, name in enumerate(model.param_names):
@@ -1250,6 +1288,28 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
     return results
 
 
+def _step_wavelengths_str(model, res):
+    """
+    ", steps at ..." fragment for the per-fit console output, giving the wavelength
+    location(s) of a model's step feature(s) at the just-completed fit's median
+    parameters. Reuses `model.vre_wavelength_param_index` (double_step's lam1,
+    poly_step's step_loc, poly_heaviside's edge_loc) -- the same generic mechanism
+    plot_example_fits/plot_vre_wavelength_vs_grid already use -- so this covers every
+    current and future step-shaped model registered with that attribute set, not just
+    double_step/poly_step/poly_heaviside by name. Empty string for models with no such
+    parameter (plain poly).
+    """
+    vre_idx = model.vre_wavelength_param_index
+    if vre_idx is None:
+        return ""
+    name1 = model.param_names[vre_idx]
+    lam1 = res["median"][vre_idx]
+    if "dlam" in model.param_names:  # double_step has a second break, lam1+dlam
+        lam2 = lam1 + res["median"][model.param_names.index("dlam")]
+        return f", steps at {name1}={lam1:.4g}um, lam2={lam2:.4g}um"
+    return f", step at {name1}={lam1:.4g}um"
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1258,9 +1318,9 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
          dlogz=DLOGZ_DEFAULT, texp_hr=10.0, run_full_grid=False, max_fits=None,
          n_examples=N_EXAMPLES_DEFAULT, n_workers=1, seed=0, model_name=MODEL_DEFAULT,
          sigma_mode=SIGMA_MODE_DEFAULT, target_snr=TARGET_SNR_DEFAULT,
-         n_repeat=N_REPEAT_DEFAULT, min_snr=MIN_SNR_DEFAULT, compare_modes=False,
-         compute_loo=False, surface_model=SURFACE_MODEL_DEFAULT, poly_order=POLY_ORDER_DEFAULT,
-         wav_min=None, wav_max=None):
+         n_repeat=N_REPEAT_DEFAULT, min_snr=MIN_SNR_DEFAULT, min_snr_wav=MIN_SNR_WAV_DEFAULT,
+         compare_modes=False, compute_loo=False, surface_model=SURFACE_MODEL_DEFAULT,
+         poly_order=POLY_ORDER_DEFAULT, wav_min=None, wav_max=None):
     out_dir = out_dir or VRE_FIT_OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     model = MODEL_REGISTRY[model_name](poly_order)
@@ -1329,10 +1389,12 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
         tag_base = tag_base + f"_wav{lo:g}-{hi:g}"
 
     if sigma_mode == "noise-model":
-        # None n_repeat means "auto-solve via --min-snr" (see resolve_n_repeat) -- the
-        # tag reflects whichever knob is actually in effect, since they produce
-        # different sigma (and generally different N per grid point for the auto case).
-        noise_tag = f"noiseN{n_repeat:g}" if n_repeat is not None else f"noiseminSNR{min_snr:g}"
+        # None n_repeat means "auto-solve via --min-snr at --min-snr-wav" (see
+        # resolve_n_repeat) -- the tag reflects whichever knob is actually in effect,
+        # since they produce different sigma (and generally different N per grid point
+        # for the auto case).
+        noise_tag = (f"noiseN{n_repeat:g}" if n_repeat is not None
+                       else f"noiseminSNR{min_snr:g}at{min_snr_wav:g}um")
     else:
         noise_tag = None
     sigma_mode_tag = {
@@ -1369,7 +1431,7 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
               flush=True)
         compare_sigma_modes(
             model, wav, all_data[idx], all_sigma_real[idx], r_min, r_max, target_snr,
-            n_repeat, min_snr, n_live, dlogz, seed, out_dir,
+            n_repeat, min_snr, min_snr_wav, n_live, dlogz, seed, out_dir,
             tag_base + f"_{model.name}", point_desc=point_desc, compute_loo=compute_loo,
         )
         return
@@ -1395,21 +1457,23 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     # identical everywhere only when --n-repeat is given explicitly.
     effective_sigma = []
     n_repeat_used_list = []
-    achieved_min_snr_list = []
-    native_min_snr_list = []
+    achieved_snr_at_ref_list = []
+    native_snr_at_ref_list = []
+    ref_wav_used_list = []
     for idx in fit_indices:
         if sigma_mode == "noise-model":
-            n_rep, achieved, native = resolve_n_repeat(
-                all_data[idx], all_sigma_real[idx], n_repeat, min_snr
+            n_rep, achieved, native, ref_wav_used = resolve_n_repeat(
+                wav, all_data[idx], all_sigma_real[idx], n_repeat, min_snr, min_snr_wav
             )
         else:
-            n_rep, achieved, native = None, None, None
+            n_rep, achieved, native, ref_wav_used = None, None, None, None
         sigma_row = compute_effective_sigma(wav, all_data[idx], all_sigma_real[idx], sigma_mode,
                                                target_snr=target_snr, n_repeat=n_rep)
         effective_sigma.append(sigma_row)
         n_repeat_used_list.append(n_rep)
-        achieved_min_snr_list.append(achieved)
-        native_min_snr_list.append(native)
+        achieved_snr_at_ref_list.append(achieved)
+        native_snr_at_ref_list.append(native)
+        ref_wav_used_list.append(ref_wav_used)
 
     t_start = time.time()
     results = [None] * len(fit_indices)
@@ -1417,17 +1481,18 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
         print(f"Fitting with {n_workers} parallel workers...", flush=True)
         jobs = [
             (i, model, wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
-              seed + i, compute_loo, n_repeat_used_list[i], achieved_min_snr_list[i],
-              native_min_snr_list[i])
+              seed + i, compute_loo, n_repeat_used_list[i], achieved_snr_at_ref_list[i],
+              native_snr_at_ref_list[i], ref_wav_used_list[i])
             for i, idx in enumerate(fit_indices)
         ]
         with multiprocessing.Pool(n_workers) as pool:
             for i, (j, res) in enumerate(pool.imap_unordered(_fit_one_index, jobs), start=1):
                 results[j] = res
                 n_str = f", N={res['n_repeat_used']}" if "n_repeat_used" in res else ""
+                step_str = _step_wavelengths_str(model, res)
                 print(f"  [{i}/{len(fit_indices)}] fit complete "
-                      f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}{n_str})",
-                      flush=True)
+                      f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}"
+                      f"{n_str}{step_str})", flush=True)
     else:
         for i, idx in enumerate(fit_indices):
             res = fit_one_spectrum(model, wav, all_data[idx], effective_sigma[i], r_min, r_max,
@@ -1435,13 +1500,15 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
                                       compute_loo=compute_loo)
             if n_repeat_used_list[i] is not None:
                 res["n_repeat_used"] = n_repeat_used_list[i]
-                res["achieved_min_snr"] = achieved_min_snr_list[i]
-                res["native_min_snr"] = native_min_snr_list[i]
+                res["achieved_snr_at_ref"] = achieved_snr_at_ref_list[i]
+                res["native_snr_at_ref"] = native_snr_at_ref_list[i]
+                res["ref_wav_used"] = ref_wav_used_list[i]
             results[i] = res
             n_str = f", N={res['n_repeat_used']}" if "n_repeat_used" in res else ""
+            step_str = _step_wavelengths_str(model, res)
             print(f"  [{i + 1}/{len(fit_indices)}] fit complete "
-                  f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}{n_str})",
-                  flush=True)
+                  f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}"
+                  f"{n_str}{step_str})", flush=True)
 
     total_wall = time.time() - t_start
     per_fit_times = np.array([r["wall_time"] for r in results])
@@ -1589,11 +1656,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--min-snr", type=float, default=MIN_SNR_DEFAULT,
         help="Only used when --sigma-mode=noise-model and --n-repeat is NOT given: "
-             f"auto-solves for the smallest N (reported as N_repeat_used, plotted in the "
-             f"diagnostics) such that the WORST per-pixel native SNR across the fit's "
-             f"wavelength range reaches at least this value after N-fold coaddition -- "
-             f"every spectral pixel used in the fit meets the threshold, not just the "
-             f"average. Default {MIN_SNR_DEFAULT:g}.",
+             f"auto-solves for the smallest N (reported as n_repeat_used, plotted in the "
+             f"diagnostics) such that the native SNR AT --min-snr-wav reaches at least "
+             f"this value after N-fold coaddition. Default {MIN_SNR_DEFAULT:g}.",
+    )
+    parser.add_argument(
+        "--min-snr-wav", type=float, default=MIN_SNR_WAV_DEFAULT,
+        help="Only used when --sigma-mode=noise-model and --n-repeat is NOT given: the "
+             f"reference wavelength (um, snapped to the nearest grid pixel) --min-snr is "
+             f"enforced at -- see resolve_n_repeat in the module docstring for why this "
+             f"is anchored to one wavelength rather than the worst pixel across the "
+             f"whole range (the deep-blue edge is near-unobservable and would force an "
+             f"enormous N). Default {MIN_SNR_WAV_DEFAULT:g}.",
     )
     parser.add_argument(
         "--wav-min", type=float, default=None,
@@ -1633,6 +1707,7 @@ if __name__ == "__main__":
          run_full_grid=args.run_full_grid, max_fits=args.max_fits, n_examples=args.n_examples,
          n_workers=args.n_workers, seed=args.seed, model_name=args.model,
          sigma_mode=args.sigma_mode, target_snr=args.target_snr,
-         n_repeat=args.n_repeat, min_snr=args.min_snr, compare_modes=args.compare_sigma_modes,
-         compute_loo=args.compute_loo, surface_model=args.surface_model,
-         poly_order=args.poly_order, wav_min=args.wav_min, wav_max=args.wav_max)
+         n_repeat=args.n_repeat, min_snr=args.min_snr, min_snr_wav=args.min_snr_wav,
+         compare_modes=args.compare_sigma_modes, compute_loo=args.compute_loo,
+         surface_model=args.surface_model, poly_order=args.poly_order,
+         wav_min=args.wav_min, wav_max=args.wav_max)
