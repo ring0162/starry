@@ -1014,9 +1014,27 @@ def fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max, n_live=N_LIV
 
 
 def _fit_one_index(args):
-    """multiprocessing.Pool-friendly wrapper: unpack args, fit, return (index, result-without-model)."""
-    (idx, model, wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
+    """multiprocessing.Pool-friendly wrapper: unpack args, fit, return (index, result-without-model).
+
+    Reconstructs `model` from its (fully picklable) recipe -- model_name + poly_order +
+    the lam1-prior knobs -- INSIDE the worker process, rather than receiving the
+    already-built Model object directly. Every MODEL_REGISTRY factory returns closures
+    for model_fn/prior_transform_fn (needed for --poly-order, and for double_step's
+    --lam1-prior-mean/--lam1-prior-std/--lam1-min/--lam1-max), and closures aren't
+    picklable via the stdlib pickle multiprocessing.Pool uses to ship task arguments to
+    worker processes -- confirmed directly: `AttributeError: Can't pickle local object
+    '_make_double_step_prior_transform_fn.<locals>.prior_transform_fn'` with --n-workers
+    > 1. Rebuilding the Model from primitives (strings/floats/None) sidesteps this
+    entirely; MODEL_REGISTRY itself is a plain module-level dict, available identically
+    in every worker process without needing to be pickled at all.
+    """
+    (idx, model_name, poly_order, lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max,
+      wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
       n_repeat_used, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used) = args
+    model = MODEL_REGISTRY[model_name](
+        poly_order=poly_order, lam1_prior_mean=lam1_prior_mean, lam1_prior_std=lam1_prior_std,
+        lam1_min=lam1_min, lam1_max=lam1_max,
+    )
     result = fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max,
                                  n_live=n_live, dlogz=dlogz, seed=seed, return_model=False,
                                  compute_loo=compute_loo)
@@ -1591,7 +1609,8 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     if n_workers > 1 and len(fit_indices) > 1:
         print(f"Fitting with {n_workers} parallel workers...", flush=True)
         jobs = [
-            (i, model, wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
+            (i, model_name, poly_order, lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max,
+              wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
               seed + i, compute_loo, n_repeat_used_list[i], achieved_snr_at_ref_list[i],
               native_snr_at_ref_list[i], ref_wav_used_list[i])
             for i, idx in enumerate(fit_indices)
