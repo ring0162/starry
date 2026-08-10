@@ -59,19 +59,32 @@ essentially no spectral feature is ever significant enough to move the fit.
   constant-snr    sigma(wav) = |data(wav)| / --target-snr. A single, FIXED
                   RELATIVE uncertainty (sigma scales with the local data
                   value) at every wavelength.
-  noise-model     sigma(wav) = sigma_real(wav) / sqrt(--n-repeat). Keeps the
-                  real, physically-motivated wavelength-dependent noise
-                  SHAPE (e.g. thermal-background-dominated toward the red
-                  end, see build_noise_context/compute_snr in
-                  proxima_phase_grid.py -- ReflectObservation.bg_noise()'s
-                  `sigma_therm` term grows like exp(-14388/(wav*T_bg)), a
-                  Planck-law thermal-emission term, with the default T_bg=
-                  283 K representing an uncooled/ambient-temperature
-                  telescope+instrument) but scales the overall AMPLITUDE
-                  down as if `--n-repeat` independent 10-hour observations
-                  were coadded -- the knob for "how much integration time
-                  before this parameterization is actually constrained by
-                  the data's real features".
+  noise-model     sigma(wav) = sigma_real(wav) / sqrt(N). Keeps the real,
+                  physically-motivated wavelength-dependent noise SHAPE
+                  (e.g. thermal-background-dominated toward the red end, see
+                  build_noise_context/compute_snr in proxima_phase_grid.py
+                  -- ReflectObservation.bg_noise()'s `sigma_therm` term
+                  grows like exp(-14388/(wav*T_bg)), a Planck-law thermal-
+                  emission term, with the default T_bg=283 K representing
+                  an uncooled/ambient-temperature telescope+instrument) but
+                  scales the overall AMPLITUDE down as if N independent
+                  10-hour observations were coadded -- the knob for "how
+                  much integration time before this parameterization is
+                  actually constrained by the data's real features". N
+                  comes from one of two places (see `resolve_n_repeat`):
+                    - `--n-repeat`: a FIXED N, used as-is.
+                    - `--min-snr` (default 5, used whenever --n-repeat is
+                      NOT given): auto-solves for the SMALLEST integer N
+                      such that the WORST per-pixel native (N=1) SNR across
+                      the fit's wavelength range reaches at least this
+                      value -- the single noisiest channel sets N, not the
+                      average, so every pixel used in the fit genuinely
+                      meets the threshold. N is resolved PER SPECTRUM (a
+                      noisier geometry/phase needs more repeats for the
+                      same floor), reported as `n_repeat_used` in the
+                      results table and plotted in the (c) diagnostics
+                      panel. The real single-10hr-observation noise
+                      (N=1, unscaled) is `--n-repeat 1`, not the default.
 
 Whichever mode picks a single constant (unweighted, and implicitly the
 reference point of constant-snr) needs that constant scaled to the data's
@@ -126,6 +139,32 @@ of the residuals with NO sigma involved at all -- the sigma-independent
 also a fair way to compare across `--model` parameterizations regardless
 of `--sigma-mode`, since reduced_chi2's scale depends on whichever sigma
 produced it.
+
+Only ONE --sigma-mode is fit per --run-full-grid run
+---------------------------------------------------------
+A normal (`--run-full-grid`) run fits every loaded grid point under exactly
+ONE `--sigma-mode` (default noise-model) -- that's the only mode that gets
+the results table + diagnostic plots for that invocation. `--compare-
+sigma-modes` DOES fit all three registered modes, but only on a SINGLE
+representative spectrum (not the full grid), writing its own small
+comparison plot/table -- it's a tuning tool, not a substitute for a real
+run. To get full-grid results under a different mode, rerun with a
+different `--sigma-mode` (each run writes its own `{tag}`-named table/
+plots, tag encodes the mode, so they don't collide) -- `write_model_
+comparison_summary`'s upsert-by-tag means `model_comparison_summary.csv`
+accumulates one row per (model, sigma_mode) combination you've actually
+run, so multiple sigma-mode runs ARE directly comparable there once run.
+
+Restricting the fit to a wavelength sub-range
+--------------------------------------------------
+`--wav-min`/`--wav-max` (um) restrict every stage -- model fitting, prior
+bounds (r_max is computed from only the kept wavelength range's data),
+and (for noise-model) the --min-snr N-solve, which only sees the same
+restricted pixels -- to a sub-range of whatever the grid actually
+simulated. Applied once, right after loading, so it's identical regardless
+of --source/--model. The output tag reflects the restriction (e.g.
+`_wav0.7-1.5`) so a restricted run's outputs never collide with a
+full-range run's.
 
 Model comparison metrics (AIC/BIC/logZ/PSIS-LOO/WAIC)
 -----------------------------------------------------------
@@ -273,8 +312,14 @@ SIGMA_MODES = ["unweighted", "constant-snr", "noise-model"]
 SIGMA_MODE_DEFAULT = "noise-model"
 TARGET_SNR_DEFAULT = 30.0  # constant-snr mode: see module docstring -- no universally
                             # correct value, use --compare-sigma-modes to tune per grid
-N_REPEAT_DEFAULT = 1.0  # noise-model mode: 1 = the real single-10hr-observation noise,
-                          # as actually predicted for this pipeline's ELT-like setup
+N_REPEAT_DEFAULT = None  # noise-model mode: None (the default) auto-solves for the
+                           # smallest N via --min-snr (see resolve_n_repeat) -- pass an
+                           # explicit --n-repeat to use a fixed N instead, which disables
+                           # the auto min-SNR solve entirely.
+MIN_SNR_DEFAULT = 5.0  # noise-model mode: only used when --n-repeat is not given --
+                         # the minimum per-pixel SNR required, after N-fold coaddition,
+                         # at EVERY wavelength point used in the fit (the worst channel
+                         # sets N, not the average) -- see resolve_n_repeat.
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +697,41 @@ def load_orbital_grid(variant="glint_on", quantity="reflectance", data_dir=ORBIT
 # ---------------------------------------------------------------------------
 # Likelihood, and the three --sigma-mode choices
 # ---------------------------------------------------------------------------
+def resolve_n_repeat(data_row, sigma_real_row, n_repeat, min_snr):
+    """
+    Resolves `noise-model`'s N (sigma = sigma_real/sqrt(N), as if N independent 10-hour
+    observations were coadded). If `n_repeat` is given explicitly (not None), it's used
+    as-is -- this function still computes the native/achieved SNR for reporting. If
+    `n_repeat` is None, auto-solves for the SMALLEST integer N such that the WORST
+    per-pixel native (N=1, i.e. the real single-observation) SNR across `data_row`'s
+    wavelength range reaches at least `min_snr`:
+
+        native_snr(wav) = |data(wav)| / sigma_real(wav)          (N=1 SNR, per pixel)
+        SNR after N coadds = native_snr(wav) * sqrt(N)
+        want: min_wav[ native_snr(wav) * sqrt(N) ] >= min_snr
+        =>    N >= (min_snr / min_wav[native_snr(wav)]) ** 2
+
+    i.e. the SINGLE WORST wavelength pixel in the fit range sets N, not the average --
+    exactly what "SNR >= min_snr across all spectral pixels" requires. `data_row`/
+    `sigma_real_row` should already be restricted to whatever wavelength range is
+    actually being fit (--wav-min/--wav-max), since that range determines which pixel is
+    worst. Returns (n_repeat_used, achieved_min_snr, native_min_snr) -- `achieved_min_snr`
+    can exceed `min_snr` slightly since N is rounded up to an integer.
+    """
+    native_snr = np.abs(data_row) / np.clip(sigma_real_row, 1e-30, None)
+    native_min_snr = float(np.min(native_snr))
+    if n_repeat is None:
+        if native_min_snr <= 0:
+            raise ValueError(
+                "native SNR is zero across the fit's wavelength range -- can't solve "
+                "for N via --min-snr; pass --n-repeat explicitly instead."
+            )
+        n_repeat = max(1, int(np.ceil((min_snr / native_min_snr) ** 2)))
+    achieved_min_snr = native_min_snr * np.sqrt(n_repeat)
+    return n_repeat, achieved_min_snr, native_min_snr
+
+
+
 def compute_effective_sigma(wav, data_row, sigma_real_row, sigma_mode, target_snr=None,
                                n_repeat=None):
     """
@@ -800,10 +880,15 @@ def fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max, n_live=N_LIV
 
 def _fit_one_index(args):
     """multiprocessing.Pool-friendly wrapper: unpack args, fit, return (index, result-without-model)."""
-    idx, model, wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo = args
+    (idx, model, wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
+      n_repeat_used, achieved_min_snr, native_min_snr) = args
     result = fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max,
                                  n_live=n_live, dlogz=dlogz, seed=seed, return_model=False,
                                  compute_loo=compute_loo)
+    if n_repeat_used is not None:
+        result["n_repeat_used"] = n_repeat_used
+        result["achieved_min_snr"] = achieved_min_snr
+        result["native_min_snr"] = native_min_snr
     return idx, result
 
 
@@ -814,12 +899,16 @@ LOO_WAIC_FIELDS = ["elpd_loo", "se_loo", "p_loo", "max_pareto_k", "n_bad_pareto_
                     "elpd_waic", "se_waic", "p_waic"]
 
 
+N_REPEAT_FIELDS = ["n_repeat_used", "achieved_min_snr", "native_min_snr"]
+
+
 def write_results_table(path, model, data_dict, indices, results):
     """
     CSV with one row per fitted grid point: grid metadata + median/p16/p84
     for each of `model.param_names` + fit/model-comparison diagnostics
     (reduced_chi2, rms_residual, aic, bic always; the LOO_WAIC_FIELDS only
-    if --compute-loo was used for this run, i.e. present on results[0]).
+    if --compute-loo was used for this run; N_REPEAT_FIELDS only for
+    sigma_mode=noise-model -- both conditional on being present on results[0]).
     The full posterior is NOT written anywhere -- only this summary.
     """
     fieldnames = ["obliquity_deg", "inclination_deg", data_dict["phase_axis_name"]]
@@ -830,6 +919,9 @@ def write_results_table(path, model, data_dict, indices, results):
     has_loo = bool(results) and "elpd_loo" in results[0]
     if has_loo:
         fieldnames += LOO_WAIC_FIELDS
+    has_n_repeat = bool(results) and "n_repeat_used" in results[0]
+    if has_n_repeat:
+        fieldnames += N_REPEAT_FIELDS
 
     with open(path, "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -846,6 +938,8 @@ def write_results_table(path, model, data_dict, indices, results):
             }
             if has_loo:
                 row.update({k: res[k] for k in LOO_WAIC_FIELDS})
+            if has_n_repeat:
+                row.update({k: res[k] for k in N_REPEAT_FIELDS})
             for i, name in enumerate(model.param_names):
                 row[f"{name}_median"] = res["median"][i]
                 row[f"{name}_p16"] = res["p16"][i]
@@ -869,6 +963,7 @@ def write_model_comparison_summary(path, model, sigma_mode, tag, results):
     reads directly.
     """
     has_loo = bool(results) and "elpd_loo" in results[0]
+    has_n_repeat = bool(results) and "n_repeat_used" in results[0]
     row = {
         "tag": tag, "model_name": model.name, "sigma_mode": sigma_mode,
         "n_points": len(results),
@@ -881,6 +976,9 @@ def write_model_comparison_summary(path, model, sigma_mode, tag, results):
         "mean_max_pareto_k": float(np.mean([r["max_pareto_k"] for r in results])) if has_loo else "",
         "frac_points_bad_pareto_k": (
             float(np.mean([r["n_bad_pareto_k"] > 0 for r in results])) if has_loo else ""
+        ),
+        "mean_n_repeat_used": (
+            float(np.mean([r["n_repeat_used"] for r in results])) if has_n_repeat else ""
         ),
     }
     fieldnames = list(row.keys())
@@ -932,8 +1030,9 @@ def plot_example_fits(model, wav, data_dict, indices, results, save_path,
         obl = data_dict["obliquity_deg"][idx]
         inc = data_dict["inclination_deg"][idx]
         phase = data_dict["phase_label"][idx]
+        n_str = f", N={res['n_repeat_used']:g}" if "n_repeat_used" in res else ""
         ax.set_title(f"obl={obl:g}, i={inc:.1f}, {data_dict['phase_axis_name']}={phase:.0f}\n"
-                       f"red.chi2={res['reduced_chi2']:.2f}, rms={res['rms_residual']:.4g}",
+                       f"red.chi2={res['reduced_chi2']:.2f}, rms={res['rms_residual']:.4g}{n_str}",
                        fontsize=8)
         # Scale to the DATA values, not the (often much larger) low-SNR-channel error
         # bar whiskers -- otherwise a handful of noisy blue-channel points blow out the
@@ -1045,7 +1144,13 @@ def plot_fit_diagnostics(results, save_path):
     axs[1, 1].set_xlabel("wall time per fit (s)")
     axs[1, 1].set_title("Timing")
 
-    axs[1, 2].axis("off")
+    if results and "n_repeat_used" in results[0]:
+        n_repeat_used = np.array([r["n_repeat_used"] for r in results])
+        axs[1, 2].hist(n_repeat_used, bins=30, color="C5")
+        axs[1, 2].set_xlabel("N repeated 10-hr observations (noise-model)")
+        axs[1, 2].set_title("Coadd count (--min-snr solve)")
+    else:
+        axs[1, 2].axis("off")
 
     fig.suptitle(f"Fit diagnostics across {len(results)} fitted grid points")
     fig.tight_layout()
@@ -1059,19 +1164,23 @@ def plot_fit_diagnostics(results, save_path):
 # spectrum, without committing to a full grid run)
 # ---------------------------------------------------------------------------
 def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, target_snr,
-                           n_repeat, n_live, dlogz, seed, out_dir, tag, point_desc="",
+                           n_repeat, min_snr, n_live, dlogz, seed, out_dir, tag, point_desc="",
                            compute_loo=False):
     """
     Fit ONE representative spectrum under all three --sigma-mode choices,
     side by side: plots data+fit for each mode, and writes a small summary
     table of each mode's fitted parameters and goodness-of-fit/model-
     comparison metrics (reduced chi^2, rms_residual, logZ, AIC, BIC, and
-    PSIS-LOO/WAIC if compute_loo) for direct comparison.
+    PSIS-LOO/WAIC if compute_loo) for direct comparison. noise-model's N is
+    resolved once here via resolve_n_repeat (see its docstring).
     """
+    n_repeat_used, achieved_min_snr, native_min_snr = resolve_n_repeat(
+        data_row, sigma_real_row, n_repeat, min_snr
+    )
     mode_kwargs = [
         ("unweighted", dict()),
         ("constant-snr", dict(target_snr=target_snr)),
-        ("noise-model", dict(n_repeat=n_repeat)),
+        ("noise-model", dict(n_repeat=n_repeat_used)),
     ]
     results = {}
     for mode, kwargs in mode_kwargs:
@@ -1082,9 +1191,12 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
         results[mode] = res
         loo_str = f", elpd_loo={res['elpd_loo']:.2f} (max k={res['max_pareto_k']:.2f})" \
             if compute_loo else ""
+        n_str = (f", N={n_repeat_used} (native min SNR={native_min_snr:.2f}, achieved="
+                  f"{achieved_min_snr:.2f})") if mode == "noise-model" else ""
         print(f"    -> reduced_chi2={res['reduced_chi2']:.3f}, rms_residual="
               f"{res['rms_residual']:.4g}, logZ={res['logz']:.2f}, aic={res['aic']:.1f}, "
-              f"bic={res['bic']:.1f}{loo_str}, wall_time={res['wall_time']:.1f}s", flush=True)
+              f"bic={res['bic']:.1f}{loo_str}{n_str}, wall_time={res['wall_time']:.1f}s",
+              flush=True)
 
     fig, axs = plt.subplots(1, len(mode_kwargs), figsize=(5 * len(mode_kwargs), 4.5), sharex=True)
     data_span = np.ptp(data_row)
@@ -1094,7 +1206,8 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
         ax.errorbar(wav, data_row, yerr=res["sigma_used"], fmt=".", color="0.5", ms=3,
                      lw=0.6, alpha=0.6, label="data")
         ax.plot(wav, model_at_median, color="C3", lw=1.5, label="median fit")
-        ax.set_title(f"{mode}\nred.chi2={res['reduced_chi2']:.2f}, "
+        n_title = f", N={n_repeat_used}" if mode == "noise-model" else ""
+        ax.set_title(f"{mode}{n_title}\nred.chi2={res['reduced_chi2']:.2f}, "
                       f"rms={res['rms_residual']:.3g}, logZ={res['logz']:.1f}\n"
                       f"AIC={res['aic']:.1f}, BIC={res['bic']:.1f}",
                       fontsize=9)
@@ -1112,7 +1225,7 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
     table_path = os.path.join(out_dir, f"double_step_vre_fit_{tag}_sigma_mode_comparison.csv")
     fieldnames = (["sigma_mode"] + [f"{name}_median" for name in model.param_names]
                     + ["reduced_chi2", "rms_residual", "aic", "bic", "logz", "logzerr",
-                        "wall_time_s"])
+                        "wall_time_s", "n_repeat_used", "achieved_min_snr", "native_min_snr"])
     if compute_loo:
         fieldnames += LOO_WAIC_FIELDS
     with open(table_path, "w", newline="") as fh:
@@ -1122,7 +1235,10 @@ def compare_sigma_modes(model, wav, data_row, sigma_real_row, r_min, r_max, targ
             res = results[mode]
             row = {"sigma_mode": mode, "reduced_chi2": res["reduced_chi2"],
                    "rms_residual": res["rms_residual"], "aic": res["aic"], "bic": res["bic"],
-                   "logz": res["logz"], "logzerr": res["logzerr"], "wall_time_s": res["wall_time"]}
+                   "logz": res["logz"], "logzerr": res["logzerr"], "wall_time_s": res["wall_time"],
+                   "n_repeat_used": n_repeat_used if mode == "noise-model" else "",
+                   "achieved_min_snr": achieved_min_snr if mode == "noise-model" else "",
+                   "native_min_snr": native_min_snr if mode == "noise-model" else ""}
             if compute_loo:
                 row.update({k: res[k] for k in LOO_WAIC_FIELDS})
             for i, name in enumerate(model.param_names):
@@ -1142,8 +1258,9 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
          dlogz=DLOGZ_DEFAULT, texp_hr=10.0, run_full_grid=False, max_fits=None,
          n_examples=N_EXAMPLES_DEFAULT, n_workers=1, seed=0, model_name=MODEL_DEFAULT,
          sigma_mode=SIGMA_MODE_DEFAULT, target_snr=TARGET_SNR_DEFAULT,
-         n_repeat=N_REPEAT_DEFAULT, compare_modes=False, compute_loo=False,
-         surface_model=SURFACE_MODEL_DEFAULT, poly_order=POLY_ORDER_DEFAULT):
+         n_repeat=N_REPEAT_DEFAULT, min_snr=MIN_SNR_DEFAULT, compare_modes=False,
+         compute_loo=False, surface_model=SURFACE_MODEL_DEFAULT, poly_order=POLY_ORDER_DEFAULT,
+         wav_min=None, wav_max=None):
     out_dir = out_dir or VRE_FIT_OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     model = MODEL_REGISTRY[model_name](poly_order)
@@ -1182,16 +1299,49 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     else:
         raise ValueError(f"Unknown source: {source!r}")
 
-    sigma_mode_tag = {
-        "unweighted": "unweighted",
-        "constant-snr": f"snr{target_snr:g}",
-        "noise-model": f"noiseN{n_repeat:g}",
-    }[sigma_mode]
-    tag = f"{tag_base}_{model.name}_{sigma_mode_tag}"
-
     wav = data_dict["wav"]
     all_data = data_dict["data"]
     all_sigma_real = data_dict["sigma_real"]
+
+    if wav_min is not None or wav_max is not None:
+        lo = float(wav_min) if wav_min is not None else float(wav.min())
+        hi = float(wav_max) if wav_max is not None else float(wav.max())
+        if lo >= hi:
+            raise ValueError(f"--wav-min ({lo}) must be less than --wav-max ({hi})")
+        wav_mask = (wav >= lo) & (wav <= hi)
+        n_kept = int(wav_mask.sum())
+        if n_kept < model.ndim + 1:
+            raise ValueError(
+                f"--wav-min/--wav-max=[{lo:g}, {hi:g}] keeps only {n_kept} wavelength "
+                f"point(s) -- too few to constrain {model.name}'s {model.ndim} parameters."
+            )
+        print(f"  Restricting fit to wav in [{lo:g}, {hi:g}] um: {n_kept}/{len(wav)} "
+              f"wavelength points kept.", flush=True)
+        wav = wav[wav_mask]
+        all_data = all_data[:, wav_mask]
+        all_sigma_real = all_sigma_real[:, wav_mask]
+        # plot_example_fits reads data_dict["data"] directly (by grid index, not via
+        # all_data) -- keep it in sync with the restricted wav/all_data/all_sigma_real,
+        # not just the local variables, or its wav/data_row shapes mismatch and crash.
+        data_dict["wav"] = wav
+        data_dict["data"] = all_data
+        data_dict["sigma_real"] = all_sigma_real
+        tag_base = tag_base + f"_wav{lo:g}-{hi:g}"
+
+    if sigma_mode == "noise-model":
+        # None n_repeat means "auto-solve via --min-snr" (see resolve_n_repeat) -- the
+        # tag reflects whichever knob is actually in effect, since they produce
+        # different sigma (and generally different N per grid point for the auto case).
+        noise_tag = f"noiseN{n_repeat:g}" if n_repeat is not None else f"noiseminSNR{min_snr:g}"
+    else:
+        noise_tag = None
+    sigma_mode_tag = {
+        "unweighted": "unweighted",
+        "constant-snr": f"snr{target_snr:g}",
+        "noise-model": noise_tag,
+    }[sigma_mode]
+    tag = f"{tag_base}_{model.name}_{sigma_mode_tag}"
+
     n_total = all_data.shape[0]
     finite_rows = np.all(np.isfinite(all_data), axis=1) & np.all(np.isfinite(all_sigma_real), axis=1)
     n_dropped = int(np.sum(~finite_rows))
@@ -1219,7 +1369,7 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
               flush=True)
         compare_sigma_modes(
             model, wav, all_data[idx], all_sigma_real[idx], r_min, r_max, target_snr,
-            n_repeat, n_live, dlogz, seed, out_dir,
+            n_repeat, min_snr, n_live, dlogz, seed, out_dir,
             tag_base + f"_{model.name}", point_desc=point_desc, compute_loo=compute_loo,
         )
         return
@@ -1239,11 +1389,27 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     print(f"dynesty settings: n_live={n_live}, dlogz={dlogz}, sample=rslice, bootstrap=0",
           flush=True)
 
-    effective_sigma = [
-        compute_effective_sigma(wav, all_data[idx], all_sigma_real[idx], sigma_mode,
-                                   target_snr=target_snr, n_repeat=n_repeat)
-        for idx in fit_indices
-    ]
+    # noise-model's N (and hence sigma) is resolved PER SPECTRUM -- a noisier geometry/
+    # phase needs more coadded repeats to hit the same --min-snr floor than a brighter
+    # one, so N generally varies across the grid when auto-solved (n_repeat=None); it's
+    # identical everywhere only when --n-repeat is given explicitly.
+    effective_sigma = []
+    n_repeat_used_list = []
+    achieved_min_snr_list = []
+    native_min_snr_list = []
+    for idx in fit_indices:
+        if sigma_mode == "noise-model":
+            n_rep, achieved, native = resolve_n_repeat(
+                all_data[idx], all_sigma_real[idx], n_repeat, min_snr
+            )
+        else:
+            n_rep, achieved, native = None, None, None
+        sigma_row = compute_effective_sigma(wav, all_data[idx], all_sigma_real[idx], sigma_mode,
+                                               target_snr=target_snr, n_repeat=n_rep)
+        effective_sigma.append(sigma_row)
+        n_repeat_used_list.append(n_rep)
+        achieved_min_snr_list.append(achieved)
+        native_min_snr_list.append(native)
 
     t_start = time.time()
     results = [None] * len(fit_indices)
@@ -1251,23 +1417,31 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
         print(f"Fitting with {n_workers} parallel workers...", flush=True)
         jobs = [
             (i, model, wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
-              seed + i, compute_loo)
+              seed + i, compute_loo, n_repeat_used_list[i], achieved_min_snr_list[i],
+              native_min_snr_list[i])
             for i, idx in enumerate(fit_indices)
         ]
         with multiprocessing.Pool(n_workers) as pool:
             for i, (j, res) in enumerate(pool.imap_unordered(_fit_one_index, jobs), start=1):
                 results[j] = res
+                n_str = f", N={res['n_repeat_used']}" if "n_repeat_used" in res else ""
                 print(f"  [{i}/{len(fit_indices)}] fit complete "
-                      f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f})",
+                      f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}{n_str})",
                       flush=True)
     else:
         for i, idx in enumerate(fit_indices):
             res = fit_one_spectrum(model, wav, all_data[idx], effective_sigma[i], r_min, r_max,
                                       n_live=n_live, dlogz=dlogz, seed=seed + i,
                                       compute_loo=compute_loo)
+            if n_repeat_used_list[i] is not None:
+                res["n_repeat_used"] = n_repeat_used_list[i]
+                res["achieved_min_snr"] = achieved_min_snr_list[i]
+                res["native_min_snr"] = native_min_snr_list[i]
             results[i] = res
+            n_str = f", N={res['n_repeat_used']}" if "n_repeat_used" in res else ""
             print(f"  [{i + 1}/{len(fit_indices)}] fit complete "
-                  f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f})", flush=True)
+                  f"({res['wall_time']:.1f}s, reduced_chi2={res['reduced_chi2']:.2f}{n_str})",
+                  flush=True)
 
     total_wall = time.time() - t_start
     per_fit_times = np.array([r["wall_time"] for r in results])
@@ -1406,9 +1580,30 @@ if __name__ == "__main__":
     parser.add_argument(
         "--n-repeat", type=float, default=N_REPEAT_DEFAULT,
         help="Only used when --sigma-mode=noise-model: sigma(wav) = sigma_real(wav) / "
-             f"sqrt(this value) -- as if this many independent 10-hour observations were "
-             f"coadded. Default {N_REPEAT_DEFAULT:g} (the real single-observation noise, "
-             "unscaled). No universally correct value -- see --compare-sigma-modes.",
+             "sqrt(this value) -- as if this many independent 10-hour observations were "
+             "coadded. Default: not set, which auto-solves for the smallest N via "
+             "--min-snr instead (see resolve_n_repeat in the module docstring). Pass a "
+             "fixed value here to override the auto solve entirely (e.g. --n-repeat 1 "
+             "for the real unscaled single-observation noise).",
+    )
+    parser.add_argument(
+        "--min-snr", type=float, default=MIN_SNR_DEFAULT,
+        help="Only used when --sigma-mode=noise-model and --n-repeat is NOT given: "
+             f"auto-solves for the smallest N (reported as N_repeat_used, plotted in the "
+             f"diagnostics) such that the WORST per-pixel native SNR across the fit's "
+             f"wavelength range reaches at least this value after N-fold coaddition -- "
+             f"every spectral pixel used in the fit meets the threshold, not just the "
+             f"average. Default {MIN_SNR_DEFAULT:g}.",
+    )
+    parser.add_argument(
+        "--wav-min", type=float, default=None,
+        help="Restrict the fit to wav >= this value (um). Default: use the full "
+             "simulated wavelength range.",
+    )
+    parser.add_argument(
+        "--wav-max", type=float, default=None,
+        help="Restrict the fit to wav <= this value (um). Default: use the full "
+             "simulated wavelength range.",
     )
     parser.add_argument(
         "--compare-sigma-modes", action="store_true",
@@ -1438,6 +1633,6 @@ if __name__ == "__main__":
          run_full_grid=args.run_full_grid, max_fits=args.max_fits, n_examples=args.n_examples,
          n_workers=args.n_workers, seed=args.seed, model_name=args.model,
          sigma_mode=args.sigma_mode, target_snr=args.target_snr,
-         n_repeat=args.n_repeat, compare_modes=args.compare_sigma_modes,
+         n_repeat=args.n_repeat, min_snr=args.min_snr, compare_modes=args.compare_sigma_modes,
          compute_loo=args.compute_loo, surface_model=args.surface_model,
-         poly_order=args.poly_order)
+         poly_order=args.poly_order, wav_min=args.wav_min, wav_max=args.wav_max)
