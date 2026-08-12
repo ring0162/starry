@@ -18,21 +18,26 @@ smooth sigmoid -- fit via nested sampling specifically because a
 discontinuous model is awkward for gradient-based least-squares but not a
 problem at all for a sampler that only needs likelihood evaluations.
 
-Custom priors for double_step's lam1 (left step location)
+Custom priors for step-location parameters
 ---------------------------------------------------------------
-`lam1`'s default prior is Uniform over the fit's wavelength range, same as
-every other model's feature-location parameter. `--lam1-prior-mean`/
-`--lam1-prior-std` (optional NORMAL prior) and `--lam1-min`/`--lam1-max`
-(optional HARD LIMITS) can each be used independently or together -- see
-`_lam1_prior_ppf`'s docstring for the exact combination logic (neither:
-unchanged Uniform default; only limits: a narrower Uniform box; only the
-normal prior: truncated to the fit's actual wavelength range since the
-sampler needs bounded support; both: a normal prior truncated to the
-explicit limits). Hard limits are always additionally clamped to the
-fit's actual wavelength range (--wav-min/--wav-max), so lam1 can never
-escape the grid regardless of what was requested. Validated at model-
-construction time (e.g. --lam1-prior-mean without --lam1-prior-std raises
-immediately), before any data loading or fitting begins.
+double_step's `lam1` (the left step), poly_step's `step_loc`, and
+poly_heaviside's `edge_loc` all default to Uniform over the fit's
+wavelength range -- same parameter role across all three (`model.
+vre_wavelength_param_index` points at it). `--step-loc-prior-mean`/
+`--step-loc-prior-std` (optional NORMAL prior) and `--step-loc-min`/
+`--step-loc-max` (optional HARD LIMITS) apply identically to whichever of
+these the selected `--model` has, and can each be used independently or
+together -- see `_step_loc_prior_ppf`'s docstring for the exact
+combination logic (neither: unchanged Uniform default; only limits: a
+narrower Uniform box; only the normal prior: truncated to the fit's
+actual wavelength range since the sampler needs bounded support; both: a
+normal prior truncated to the explicit limits). Hard limits are always
+additionally clamped to the fit's actual wavelength range (--wav-min/
+--wav-max), so the step location can never escape the grid regardless of
+what was requested. Validated at model-construction time (e.g.
+--step-loc-prior-mean without --step-loc-prior-std raises immediately),
+before any data loading or fitting begins. Has no effect on `poly` (no
+step-location parameter at all) -- printed as a note if set anyway.
 
 Uncertainties, and why `spectra / noise` isn't used directly
 ----------------------------------------------------------------
@@ -422,40 +427,65 @@ def _double_step_model_fn(theta, wav):
     return np.where(wav < lam1, R1, np.where(wav < lam2, R2, R3))
 
 
-def _lam1_prior_ppf(wav_min, wav_max, lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max):
-    """
-    Returns u -> lam1 for double_step's first (left) step location, implementing
-    whichever combination of an optional NORMAL prior (--lam1-prior-mean/--lam1-prior-
-    std) and optional HARD LIMITS (--lam1-min/--lam1-max) was requested -- both are
-    optional and independent of each other:
+def _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min,
+                                step_loc_max):
+    """Shared validation for --step-loc-prior-mean/--step-loc-prior-std/--step-loc-min/
+    --step-loc-max, called at model-construction time (before any data loading or
+    fitting) by every model with a step-location parameter (double_step, poly_step,
+    poly_heaviside), so a bad combination fails immediately rather than partway
+    through a long grid run."""
+    if (step_loc_prior_mean is None) != (step_loc_prior_std is None):
+        raise ValueError(
+            "--step-loc-prior-mean and --step-loc-prior-std must both be given "
+            "together, or neither (got only one)."
+        )
+    if step_loc_min is not None and step_loc_max is not None and step_loc_min >= step_loc_max:
+        raise ValueError(
+            f"--step-loc-min ({step_loc_min}) must be less than --step-loc-max "
+            f"({step_loc_max})."
+        )
 
-      neither given     lam1 ~ Uniform(wav_min, wav_max) -- unchanged default.
-      only hard limits  lam1 ~ Uniform(lam1_min, lam1_max) -- a box narrower than the
-                        full fit range, still flat within it.
-      only normal prior lam1 ~ Normal(mean, std), truncated to [wav_min, wav_max] --
-                        the sampler needs bounded support and lam1 must physically stay
-                        on the actual wavelength grid, so it's truncated there even
-                        with no explicit hard limits requested.
-      both given        lam1 ~ Normal(mean, std), truncated to [lam1_min, lam1_max].
+
+def _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean, step_loc_prior_std,
+                           step_loc_min, step_loc_max):
+    """
+    Returns u -> step_loc for a model's step/feature-location parameter (double_step's
+    lam1, poly_step's step_loc, poly_heaviside's edge_loc -- whichever `model.
+    vre_wavelength_param_index` points at), implementing whichever combination of an
+    optional NORMAL prior (--step-loc-prior-mean/--step-loc-prior-std) and optional
+    HARD LIMITS (--step-loc-min/--step-loc-max) was requested -- both are optional and
+    independent of each other:
+
+      neither given     step_loc ~ Uniform(wav_min, wav_max) -- unchanged default.
+      only hard limits  step_loc ~ Uniform(step_loc_min, step_loc_max) -- a box
+                        narrower than the full fit range, still flat within it.
+      only normal prior step_loc ~ Normal(mean, std), truncated to [wav_min, wav_max]
+                        -- the sampler needs bounded support and step_loc must
+                        physically stay on the actual wavelength grid, so it's
+                        truncated there even with no explicit hard limits requested.
+      both given        step_loc ~ Normal(mean, std), truncated to [step_loc_min,
+                        step_loc_max].
 
     Hard limits (explicit or the implicit [wav_min, wav_max] fallback) are always
     additionally clamped to the fit's ACTUAL [wav_min, wav_max] (which can be narrower
-    than the simulated grid via --wav-min/--wav-max), so lam1 can never escape the
-    wavelength grid regardless of what --lam1-min/--lam1-max requested.
+    than the simulated grid via --wav-min/--wav-max), so step_loc can never escape the
+    wavelength grid regardless of what --step-loc-min/--step-loc-max requested.
     """
-    lo = max(lam1_min, wav_min) if lam1_min is not None else wav_min
-    hi = min(lam1_max, wav_max) if lam1_max is not None else wav_max
+    lo = max(step_loc_min, wav_min) if step_loc_min is not None else wav_min
+    hi = min(step_loc_max, wav_max) if step_loc_max is not None else wav_max
     if lo >= hi:
         raise ValueError(
-            f"lam1's effective bounds [{lo:g}, {hi:g}] (--lam1-min/--lam1-max clamped "
-            f"to the fit's actual wavelength range [{wav_min:g}, {wav_max:g}]) are "
-            f"invalid or empty."
+            f"step_loc's effective bounds [{lo:g}, {hi:g}] (--step-loc-min/--step-loc-max "
+            f"clamped to the fit's actual wavelength range [{wav_min:g}, {wav_max:g}]) "
+            f"are invalid or empty."
         )
-    if lam1_prior_mean is not None:
-        a = (lo - lam1_prior_mean) / lam1_prior_std
-        b = (hi - lam1_prior_mean) / lam1_prior_std
+    if step_loc_prior_mean is not None:
+        a = (lo - step_loc_prior_mean) / step_loc_prior_std
+        b = (hi - step_loc_prior_mean) / step_loc_prior_std
         def ppf(u):
-            return float(truncnorm.ppf(u, a, b, loc=lam1_prior_mean, scale=lam1_prior_std))
+            return float(
+                truncnorm.ppf(u, a, b, loc=step_loc_prior_mean, scale=step_loc_prior_std)
+            )
         return ppf
 
     def ppf(u):
@@ -463,21 +493,21 @@ def _lam1_prior_ppf(wav_min, wav_max, lam1_prior_mean, lam1_prior_std, lam1_min,
     return ppf
 
 
-def _make_double_step_prior_transform_fn(lam1_prior_mean=None, lam1_prior_std=None,
-                                            lam1_min=None, lam1_max=None):
+def _make_double_step_prior_transform_fn(step_loc_prior_mean=None, step_loc_prior_std=None,
+                                            step_loc_min=None, step_loc_max=None):
     """
     R1, R2, R3 ~ Uniform(r_min, r_max) independently (per the user's
     "three reflectance values, all independent variables in the fit").
-    lam1's prior is built by `_lam1_prior_ppf` (see its docstring for the
-    --lam1-prior-mean/--lam1-prior-std/--lam1-min/--lam1-max combinations).
-    dlam ~ Uniform(0, wav_max - lam1) -- a prior transform conditional on
-    the already-drawn lam1, guaranteeing lam2 = lam1 + dlam never exceeds
-    the wavelength grid (still holds under every lam1 prior above, since
-    lam1's support is always clamped to <= wav_max).
+    lam1's prior is built by `_step_loc_prior_ppf` (see its docstring for the
+    --step-loc-prior-mean/--step-loc-prior-std/--step-loc-min/--step-loc-max
+    combinations). dlam ~ Uniform(0, wav_max - lam1) -- a prior transform
+    conditional on the already-drawn lam1, guaranteeing lam2 = lam1 + dlam
+    never exceeds the wavelength grid (still holds under every lam1 prior
+    above, since lam1's support is always clamped to <= wav_max).
     """
     def prior_transform_fn(wav_min, wav_max, r_min, r_max):
-        lam1_ppf = _lam1_prior_ppf(wav_min, wav_max, lam1_prior_mean, lam1_prior_std,
-                                      lam1_min, lam1_max)
+        lam1_ppf = _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean,
+                                          step_loc_prior_std, step_loc_min, step_loc_max)
 
         def prior_transform(u):
             R1 = r_min + u[0] * (r_max - r_min)
@@ -520,13 +550,14 @@ def _poly_coeff_prior(u_poly, r_min, r_max):
     return theta
 
 
-def _make_poly_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None, lam1_prior_std=None,
-                        lam1_min=None, lam1_max=None):
+def _make_poly_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
+                        step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """Nth-order polynomial, no feature -- a pure smooth-continuum baseline to compare
     double_step/poly_step/poly_heaviside against (does the data actually need a
     feature at all, beyond whatever curvature a plain polynomial already captures?).
-    lam1_prior_*/lam1_min/lam1_max are double_step-only and accepted-but-ignored here
-    purely for MODEL_REGISTRY's uniform factory calling convention."""
+    step_loc_prior_*/step_loc_min/step_loc_max have no step-location parameter to apply
+    to and are accepted-but-ignored here purely for MODEL_REGISTRY's uniform factory
+    calling convention."""
     order = poly_order
     param_names = [f"c{i}" for i in range(order + 1)]
 
@@ -541,13 +572,14 @@ def _make_poly_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None, lam1_p
     return Model(f"poly{order}", param_names, model_fn, prior_transform_fn)
 
 
-def _make_poly_step_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
-                             lam1_prior_std=None, lam1_min=None, lam1_max=None):
+def _make_poly_step_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
+                             step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """poly + a 2-parameter (step_loc, step_size) hard step: reflectance = poly(x) +
     step_size * (wav >= step_loc) -- a single sharp feature on a smooth continuum,
-    simpler than double_step's full 3-level/2-break shape. lam1_prior_*/lam1_min/
-    lam1_max are double_step-only and accepted-but-ignored here purely for
-    MODEL_REGISTRY's uniform factory calling convention."""
+    simpler than double_step's full 3-level/2-break shape. step_loc_prior_mean/
+    step_loc_prior_std/step_loc_min/step_loc_max customize step_loc's prior -- see
+    _step_loc_prior_ppf's docstring for the four mean/std/limits combinations."""
+    _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
     order = poly_order
     param_names = [f"c{i}" for i in range(order + 1)] + ["step_loc", "step_size"]
 
@@ -557,10 +589,12 @@ def _make_poly_step_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
 
     def prior_transform_fn(wav_min, wav_max, r_min, r_max):
         span = r_max - r_min
+        step_loc_ppf = _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean,
+                                              step_loc_prior_std, step_loc_min, step_loc_max)
         def prior_transform(u):
             theta = np.empty(order + 3)
             theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
-            theta[order + 1] = wav_min + u[order + 1] * (wav_max - wav_min)  # step_loc
+            theta[order + 1] = step_loc_ppf(u[order + 1])  # step_loc
             theta[order + 2] = -span + u[order + 2] * (2.0 * span)  # step_size, signed
             return theta
         return prior_transform
@@ -569,15 +603,17 @@ def _make_poly_step_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
                    vre_wavelength_param_index=order + 1)
 
 
-def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
-                                  lam1_prior_std=None, lam1_min=None, lam1_max=None):
+def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
+                                  step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """poly + a 3-parameter SMOOTH logistic step (Brandt 2014): reflectance = poly(x) +
     b / (1 + exp(smooth * (edge_loc - wav))) -- the only registered model whose feature
     isn't a hard discontinuity; `smooth` lets the sampler infer the transition's actual
     sharpness (bounded [SMOOTH_MIN_DEFAULT, SMOOTH_MAX_DEFAULT]) instead of assuming a
     perfectly sharp (poly_step, double_step) or perfectly absent (poly) edge.
-    lam1_prior_*/lam1_min/lam1_max are double_step-only and accepted-but-ignored here
-    purely for MODEL_REGISTRY's uniform factory calling convention."""
+    step_loc_prior_mean/step_loc_prior_std/step_loc_min/step_loc_max customize
+    edge_loc's prior -- see _step_loc_prior_ppf's docstring for the four mean/std/
+    limits combinations."""
+    _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
     order = poly_order
     param_names = [f"c{i}" for i in range(order + 1)] + ["edge_loc", "smooth", "b"]
 
@@ -598,10 +634,12 @@ def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=No
 
     def prior_transform_fn(wav_min, wav_max, r_min, r_max):
         span = r_max - r_min
+        edge_loc_ppf = _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean,
+                                              step_loc_prior_std, step_loc_min, step_loc_max)
         def prior_transform(u):
             theta = np.empty(order + 4)
             theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
-            theta[order + 1] = wav_min + u[order + 1] * (wav_max - wav_min)  # edge_loc
+            theta[order + 1] = edge_loc_ppf(u[order + 1])  # edge_loc
             theta[order + 2] = SMOOTH_MIN_DEFAULT + u[order + 2] * (
                 SMOOTH_MAX_DEFAULT - SMOOTH_MIN_DEFAULT
             )  # smooth
@@ -613,24 +651,17 @@ def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=No
                    vre_wavelength_param_index=order + 1)
 
 
-def _make_double_step_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
-                               lam1_prior_std=None, lam1_min=None, lam1_max=None):
+def _make_double_step_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
+                               step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """double_step ignores poly_order (its shape is fixed at 5 parameters) -- accepted
     only for MODEL_REGISTRY's uniform factory calling convention across all models.
-    lam1_prior_mean/lam1_prior_std/lam1_min/lam1_max customize the left step's (lam1)
-    prior -- see _lam1_prior_ppf's docstring for the four mean/std/limits combinations.
-    Validated here (at model-construction time, before any data loading/fitting) so a
-    bad combination fails immediately rather than partway through a long grid run."""
-    if (lam1_prior_mean is None) != (lam1_prior_std is None):
-        raise ValueError(
-            "--lam1-prior-mean and --lam1-prior-std must both be given together, or "
-            "neither (got only one)."
-        )
-    if lam1_min is not None and lam1_max is not None and lam1_min >= lam1_max:
-        raise ValueError(f"--lam1-min ({lam1_min}) must be less than --lam1-max ({lam1_max}).")
+    step_loc_prior_mean/step_loc_prior_std/step_loc_min/step_loc_max customize the left
+    step's (lam1) prior -- see _step_loc_prior_ppf's docstring for the four mean/std/
+    limits combinations."""
+    _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
     prior_transform_fn = _make_double_step_prior_transform_fn(
-        lam1_prior_mean=lam1_prior_mean, lam1_prior_std=lam1_prior_std,
-        lam1_min=lam1_min, lam1_max=lam1_max,
+        step_loc_prior_mean=step_loc_prior_mean, step_loc_prior_std=step_loc_prior_std,
+        step_loc_min=step_loc_min, step_loc_max=step_loc_max,
     )
     return Model(
         "double_step", ["R1", "R2", "R3", "lam1", "dlam"],
@@ -640,9 +671,11 @@ def _make_double_step_model(poly_order=POLY_ORDER_DEFAULT, lam1_prior_mean=None,
 
 MODEL_REGISTRY = {
     # Every entry is a factory with the SAME keyword signature (poly_order,
-    # lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max), each accepting-but-ignoring
-    # whichever of those don't apply to it, so main() has one uniform call path
-    # regardless of which model-specific knobs actually affect a given model's shape.
+    # step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max), each
+    # accepting-but-ignoring whichever of those don't apply to it (poly_order for
+    # double_step; the step_loc_* knobs for poly, which has no step-location parameter
+    # at all), so main() has one uniform call path regardless of which model-specific
+    # knobs actually affect a given model's shape.
     "double_step": _make_double_step_model,
     "poly": _make_poly_model,
     "poly_step": _make_poly_step_model,
@@ -1017,23 +1050,25 @@ def _fit_one_index(args):
     """multiprocessing.Pool-friendly wrapper: unpack args, fit, return (index, result-without-model).
 
     Reconstructs `model` from its (fully picklable) recipe -- model_name + poly_order +
-    the lam1-prior knobs -- INSIDE the worker process, rather than receiving the
-    already-built Model object directly. Every MODEL_REGISTRY factory returns closures
-    for model_fn/prior_transform_fn (needed for --poly-order, and for double_step's
-    --lam1-prior-mean/--lam1-prior-std/--lam1-min/--lam1-max), and closures aren't
-    picklable via the stdlib pickle multiprocessing.Pool uses to ship task arguments to
-    worker processes -- confirmed directly: `AttributeError: Can't pickle local object
-    '_make_double_step_prior_transform_fn.<locals>.prior_transform_fn'` with --n-workers
-    > 1. Rebuilding the Model from primitives (strings/floats/None) sidesteps this
-    entirely; MODEL_REGISTRY itself is a plain module-level dict, available identically
-    in every worker process without needing to be pickled at all.
+    the step-location prior knobs -- INSIDE the worker process, rather than receiving
+    the already-built Model object directly. Every MODEL_REGISTRY factory returns
+    closures for model_fn/prior_transform_fn (needed for --poly-order, and for
+    --step-loc-prior-mean/--step-loc-prior-std/--step-loc-min/--step-loc-max), and
+    closures aren't picklable via the stdlib pickle multiprocessing.Pool uses to ship
+    task arguments to worker processes -- confirmed directly: `AttributeError: Can't
+    pickle local object '_make_double_step_prior_transform_fn.<locals>.
+    prior_transform_fn'` with --n-workers > 1. Rebuilding the Model from primitives
+    (strings/floats/None) sidesteps this entirely; MODEL_REGISTRY itself is a plain
+    module-level dict, available identically in every worker process without needing
+    to be pickled at all.
     """
-    (idx, model_name, poly_order, lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max,
-      wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
+    (idx, model_name, poly_order, step_loc_prior_mean, step_loc_prior_std, step_loc_min,
+      step_loc_max, wav, data_row, sigma_row, r_min, r_max, n_live, dlogz, seed, compute_loo,
       n_repeat_used, achieved_snr_at_ref, native_snr_at_ref, ref_wav_used) = args
     model = MODEL_REGISTRY[model_name](
-        poly_order=poly_order, lam1_prior_mean=lam1_prior_mean, lam1_prior_std=lam1_prior_std,
-        lam1_min=lam1_min, lam1_max=lam1_max,
+        poly_order=poly_order, step_loc_prior_mean=step_loc_prior_mean,
+        step_loc_prior_std=step_loc_prior_std, step_loc_min=step_loc_min,
+        step_loc_max=step_loc_max,
     )
     result = fit_one_spectrum(model, wav, data_row, sigma_row, r_min, r_max,
                                  n_live=n_live, dlogz=dlogz, seed=seed, return_model=False,
@@ -1440,22 +1475,25 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
          sigma_mode=SIGMA_MODE_DEFAULT, target_snr=TARGET_SNR_DEFAULT,
          n_repeat=N_REPEAT_DEFAULT, min_snr=MIN_SNR_DEFAULT, min_snr_wav=MIN_SNR_WAV_DEFAULT,
          compare_modes=False, compute_loo=False, surface_model=SURFACE_MODEL_DEFAULT,
-         poly_order=POLY_ORDER_DEFAULT, wav_min=None, wav_max=None, lam1_prior_mean=None,
-         lam1_prior_std=None, lam1_min=None, lam1_max=None):
+         poly_order=POLY_ORDER_DEFAULT, wav_min=None, wav_max=None, step_loc_prior_mean=None,
+         step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     out_dir = out_dir or VRE_FIT_OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     model = MODEL_REGISTRY[model_name](
-        poly_order=poly_order, lam1_prior_mean=lam1_prior_mean, lam1_prior_std=lam1_prior_std,
-        lam1_min=lam1_min, lam1_max=lam1_max,
+        poly_order=poly_order, step_loc_prior_mean=step_loc_prior_mean,
+        step_loc_prior_std=step_loc_prior_std, step_loc_min=step_loc_min,
+        step_loc_max=step_loc_max,
     )
     if model_name == "double_step" and poly_order != POLY_ORDER_DEFAULT:
         print(f"  (--poly-order={poly_order} has no effect on --model=double_step, "
               f"only poly/poly_step/poly_heaviside)", flush=True)
-    if model_name != "double_step" and any(
-        v is not None for v in (lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max)
+    if model.vre_wavelength_param_index is None and any(
+        v is not None for v in
+        (step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
     ):
-        print(f"  (--lam1-prior-mean/--lam1-prior-std/--lam1-min/--lam1-max have no "
-              f"effect on --model={model_name}, only double_step)", flush=True)
+        print(f"  (--step-loc-prior-mean/--step-loc-prior-std/--step-loc-min/"
+              f"--step-loc-max have no effect on --model={model_name} (no step-location "
+              f"parameter), only double_step/poly_step/poly_heaviside)", flush=True)
 
     print(f"Loading {source} grid (variant={variant}, quantity={quantity}, "
           f"surface_model={surface_model})...", flush=True)
@@ -1609,8 +1647,8 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     if n_workers > 1 and len(fit_indices) > 1:
         print(f"Fitting with {n_workers} parallel workers...", flush=True)
         jobs = [
-            (i, model_name, poly_order, lam1_prior_mean, lam1_prior_std, lam1_min, lam1_max,
-              wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
+            (i, model_name, poly_order, step_loc_prior_mean, step_loc_prior_std, step_loc_min,
+              step_loc_max, wav, all_data[idx], effective_sigma[i], r_min, r_max, n_live, dlogz,
               seed + i, compute_loo, n_repeat_used_list[i], achieved_snr_at_ref_list[i],
               native_snr_at_ref_list[i], ref_wav_used_list[i])
             for i, idx in enumerate(fit_indices)
@@ -1763,32 +1801,37 @@ if __name__ == "__main__":
              f"double_step). Default {POLY_ORDER_DEFAULT}.",
     )
     parser.add_argument(
-        "--lam1-prior-mean", type=float, default=None,
-        help="Only used when --model=double_step: optional NORMAL prior mean (um) for "
-             "the left step's location, lam1. Must be given together with "
-             "--lam1-prior-std, or neither. Combines independently with --lam1-min/"
-             "--lam1-max (a truncated normal if both given) -- see _lam1_prior_ppf in "
-             "the module docstring for all four combinations. Default: not set, i.e. "
-             "lam1 ~ Uniform over whatever hard limits are in effect.",
+        "--step-loc-prior-mean", type=float, default=None,
+        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+             "NORMAL prior mean (um) for the model's step-location parameter (double_"
+             "step's lam1, poly_step's step_loc, poly_heaviside's edge_loc). Must be "
+             "given together with --step-loc-prior-std, or neither. Combines "
+             "independently with --step-loc-min/--step-loc-max (a truncated normal if "
+             "both given) -- see _step_loc_prior_ppf in the module docstring for all "
+             "four combinations. Default: not set, i.e. Uniform over whatever hard "
+             "limits are in effect.",
     )
     parser.add_argument(
-        "--lam1-prior-std", type=float, default=None,
-        help="Only used when --model=double_step: optional NORMAL prior std (um) for "
-             "lam1. Must be given together with --lam1-prior-mean, or neither.",
+        "--step-loc-prior-std", type=float, default=None,
+        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+             "NORMAL prior std (um) for the step-location parameter. Must be given "
+             "together with --step-loc-prior-mean, or neither.",
     )
     parser.add_argument(
-        "--lam1-min", type=float, default=None,
-        help="Only used when --model=double_step: optional HARD LOWER LIMIT (um) on "
-             "lam1, independent of --lam1-prior-mean/--lam1-prior-std -- with no "
-             "normal prior this makes lam1 ~ Uniform(lam1_min, lam1_max) instead of "
-             "the full fit wavelength range; with a normal prior it truncates it. "
-             "Always additionally clamped to the fit's actual wavelength range. "
-             "Default: not set (the fit's wav_min).",
+        "--step-loc-min", type=float, default=None,
+        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+             "HARD LOWER LIMIT (um) on the step-location parameter, independent of "
+             "--step-loc-prior-mean/--step-loc-prior-std -- with no normal prior this "
+             "makes it ~ Uniform(step_loc_min, step_loc_max) instead of the full fit "
+             "wavelength range; with a normal prior it truncates it. Always "
+             "additionally clamped to the fit's actual wavelength range. Default: not "
+             "set (the fit's wav_min).",
     )
     parser.add_argument(
-        "--lam1-max", type=float, default=None,
-        help="Only used when --model=double_step: optional HARD UPPER LIMIT (um) on "
-             "lam1 -- see --lam1-min. Default: not set (the fit's wav_max).",
+        "--step-loc-max", type=float, default=None,
+        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+             "HARD UPPER LIMIT (um) on the step-location parameter -- see "
+             "--step-loc-min. Default: not set (the fit's wav_max).",
     )
     parser.add_argument(
         "--sigma-mode", choices=SIGMA_MODES, default=SIGMA_MODE_DEFAULT,
@@ -1868,5 +1911,7 @@ if __name__ == "__main__":
          n_repeat=args.n_repeat, min_snr=args.min_snr, min_snr_wav=args.min_snr_wav,
          compare_modes=args.compare_sigma_modes, compute_loo=args.compute_loo,
          surface_model=args.surface_model, poly_order=args.poly_order,
-         wav_min=args.wav_min, wav_max=args.wav_max, lam1_prior_mean=args.lam1_prior_mean,
-         lam1_prior_std=args.lam1_prior_std, lam1_min=args.lam1_min, lam1_max=args.lam1_max)
+         wav_min=args.wav_min, wav_max=args.wav_max,
+         step_loc_prior_mean=args.step_loc_prior_mean,
+         step_loc_prior_std=args.step_loc_prior_std, step_loc_min=args.step_loc_min,
+         step_loc_max=args.step_loc_max)
