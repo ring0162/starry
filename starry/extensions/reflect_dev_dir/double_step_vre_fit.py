@@ -374,7 +374,7 @@ MIN_SNR_WAV_DEFAULT = 0.7  # noise-model mode: the reference wavelength (um) --m
 # Model registry -- every fit/plot/table function below takes a `Model` rather than
 # assuming double_step specifically, so additional parameterizations ("other
 # parameterizations, to be defined" per this session's original design discussion) can
-# be registered here without touching anything else. Four are registered:
+# be registered here without touching anything else. Six are registered:
 #
 #   double_step     The original hard 3-level, 2-break step (see module docstring).
 #   poly            An Nth-order polynomial in normalized wavelength -- no feature at
@@ -387,10 +387,16 @@ MIN_SNR_WAV_DEFAULT = 0.7  # noise-model mode: the reference wavelength (um) --m
 #                    letting the sampler itself infer how sharp/gradual the transition
 #                    actually is via the `smooth` parameter instead of assuming either
 #                    extreme.
+#   poly_step_w_gaussians       poly_step + two Gaussian absorption dips at FIXED
+#                    centers DIP_CENTERS (1.45um, 1.94um, water-band-like locations) --
+#                    only each dip's depth (non-negative -- always subtracted, never a
+#                    bump) and width are free parameters. See _gaussian_dips/_dip_prior.
+#   poly_heaviside_w_gaussians  poly_heaviside + the same two fixed-center Gaussian dips.
 #
-# poly/poly_step/poly_heaviside all share an Nth-order polynomial baseline (`--poly-
-# order`, default POLY_ORDER_DEFAULT) fit in NORMALIZED wavelength x = (wav - wav.min())
-# / (wav.max() - wav.min()) in [0, 1] -- not raw wav in um -- so coefficients stay
+# poly/poly_step/poly_heaviside (and their _w_gaussians variants) all share an
+# Nth-order polynomial baseline (`--poly-order`, default POLY_ORDER_DEFAULT) fit in
+# NORMALIZED wavelength x = (wav - wav.min()) / (wav.max() - wav.min()) in [0, 1] --
+# not raw wav in um -- so coefficients stay
 # well-scaled regardless of order (raw wav**order would blow up/underflow for high
 # order against a sub-3-um-scale wavelength grid) and are directly comparable to
 # double_step's R-level scale via the shared r_min/r_max prior bounds. Coefficient c0
@@ -398,7 +404,7 @@ MIN_SNR_WAV_DEFAULT = 0.7  # noise-model mode: the reference wavelength (um) --m
 # scale as double_step's R1 and gets the same Uniform(r_min, r_max) prior; higher-order
 # coefficients (and the step-size/`b` terms below) are signed slope/curvature/step
 # contributions on top of that baseline, so they get Uniform(-span, span), span =
-# r_max - r_min -- see `_poly_coeff_prior` (shared by all three, not reimplemented per
+# r_max - r_min -- see `_poly_coeff_prior` (shared by all five, not reimplemented per
 # model). Comparing these against double_step (or each other) via AIC/BIC/logZ/
 # --compute-loo's LOO/WAIC (see "Model comparison metrics" above) is the actual point
 # of registering them -- run this script once per --model choice against the same
@@ -550,6 +556,46 @@ def _poly_coeff_prior(u_poly, r_min, r_max):
     return theta
 
 
+# Fixed (not free-parameter) centers for the two Gaussian absorption dips added by
+# poly_step_w_gaussians/poly_heaviside_w_gaussians -- 1.45um and 1.94um, water-band-like
+# absorption feature locations. Only each dip's depth and width are fit; edit here (not
+# via CLI) to change a center, matching SMOOTH_MIN_DEFAULT/SMOOTH_MAX_DEFAULT's pattern
+# of fixed, in-code model-shape constants.
+DIP_CENTERS = (1.45, 1.94)
+DIP_WIDTH_MIN_DEFAULT = 0.01  # um -- dip width prior lower bound, a narrow absorption line
+DIP_WIDTH_MAX_DEFAULT = 0.15  # um -- dip width prior upper bound, a broad absorption band
+
+
+def _gaussian_dips(wav, dip_params):
+    """
+    sum over DIP_CENTERS of -depth * exp(-0.5*((wav-center)/width)**2), given
+    `dip_params` = [depth1, width1, depth2, width2] (in DIP_CENTERS order). Depth is
+    ALWAYS SUBTRACTED (not signed) -- see `_dip_prior`'s non-negative depth prior -- so
+    this is always a genuine dip (reflectance decrement), never a bump, matching the
+    request for absorption-like features layered on top of a poly_step/poly_heaviside
+    baseline. Shared by poly_step_w_gaussians/poly_heaviside_w_gaussians's model_fn."""
+    total = np.zeros_like(wav, dtype=float)
+    for i, center in enumerate(DIP_CENTERS):
+        depth, width = dip_params[2 * i], dip_params[2 * i + 1]
+        total = total - depth * np.exp(-0.5 * ((wav - center) / width) ** 2)
+    return total
+
+
+def _dip_prior(u_dip, r_min, r_max):
+    """For each of the two fixed-center dips (DIP_CENTERS order): depth ~ Uniform(0,
+    span), span = r_max - r_min -- NON-NEGATIVE (see _gaussian_dips: always subtracted,
+    so this alone makes it a dip, not a signed bump/dip choice); width ~
+    Uniform(DIP_WIDTH_MIN_DEFAULT, DIP_WIDTH_MAX_DEFAULT) um. Shared by poly_step_w_
+    gaussians/poly_heaviside_w_gaussians's prior_transform_fn."""
+    span = r_max - r_min
+    theta = np.empty(4)
+    theta[0] = u_dip[0] * span  # dip1 depth
+    theta[1] = DIP_WIDTH_MIN_DEFAULT + u_dip[1] * (DIP_WIDTH_MAX_DEFAULT - DIP_WIDTH_MIN_DEFAULT)
+    theta[2] = u_dip[2] * span  # dip2 depth
+    theta[3] = DIP_WIDTH_MIN_DEFAULT + u_dip[3] * (DIP_WIDTH_MAX_DEFAULT - DIP_WIDTH_MIN_DEFAULT)
+    return theta
+
+
 def _make_poly_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
                         step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """Nth-order polynomial, no feature -- a pure smooth-continuum baseline to compare
@@ -603,6 +649,40 @@ def _make_poly_step_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=Non
                    vre_wavelength_param_index=order + 1)
 
 
+def _make_poly_step_w_gaussians_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
+                                         step_loc_prior_std=None, step_loc_min=None,
+                                         step_loc_max=None):
+    """poly_step (see its docstring) + two fixed-center Gaussian absorption dips at
+    DIP_CENTERS (1.45um, 1.94um -- not free parameters; only each dip's depth and
+    width are fit) -- see _gaussian_dips/_dip_prior's docstrings. step_loc_prior_*/
+    step_loc_min/step_loc_max still customize step_loc's prior exactly as in poly_step."""
+    _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
+    order = poly_order
+    param_names = ([f"c{i}" for i in range(order + 1)] + ["step_loc", "step_size"]
+                     + ["dip1_depth", "dip1_width", "dip2_depth", "dip2_width"])
+
+    def model_fn(theta, wav):
+        coeffs, step_loc, step_size = theta[:order + 1], theta[order + 1], theta[order + 2]
+        baseline = _poly_baseline(coeffs, wav) + step_size * (wav >= step_loc)
+        return baseline + _gaussian_dips(wav, theta[order + 3:order + 7])
+
+    def prior_transform_fn(wav_min, wav_max, r_min, r_max):
+        span = r_max - r_min
+        step_loc_ppf = _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean,
+                                              step_loc_prior_std, step_loc_min, step_loc_max)
+        def prior_transform(u):
+            theta = np.empty(order + 7)
+            theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
+            theta[order + 1] = step_loc_ppf(u[order + 1])  # step_loc
+            theta[order + 2] = -span + u[order + 2] * (2.0 * span)  # step_size, signed
+            theta[order + 3:order + 7] = _dip_prior(u[order + 3:order + 7], r_min, r_max)
+            return theta
+        return prior_transform
+
+    return Model(f"poly{order}_step_w_gaussians", param_names, model_fn, prior_transform_fn,
+                   vre_wavelength_param_index=order + 1)
+
+
 def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
                                   step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """poly + a 3-parameter SMOOTH logistic step (Brandt 2014): reflectance = poly(x) +
@@ -651,6 +731,48 @@ def _make_poly_heaviside_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mea
                    vre_wavelength_param_index=order + 1)
 
 
+def _make_poly_heaviside_w_gaussians_model(poly_order=POLY_ORDER_DEFAULT,
+                                              step_loc_prior_mean=None, step_loc_prior_std=None,
+                                              step_loc_min=None, step_loc_max=None):
+    """poly_heaviside (see its docstring) + two fixed-center Gaussian absorption dips
+    at DIP_CENTERS (1.45um, 1.94um -- not free parameters; only each dip's depth and
+    width are fit) -- see _gaussian_dips/_dip_prior's docstrings. step_loc_prior_*/
+    step_loc_min/step_loc_max still customize edge_loc's prior exactly as in
+    poly_heaviside."""
+    _validate_step_loc_prior(step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
+    order = poly_order
+    param_names = ([f"c{i}" for i in range(order + 1)] + ["edge_loc", "smooth", "b"]
+                     + ["dip1_depth", "dip1_width", "dip2_depth", "dip2_width"])
+
+    def model_fn(theta, wav):
+        coeffs = theta[:order + 1]
+        edge_loc, smooth, b = theta[order + 1], theta[order + 2], theta[order + 3]
+        with np.errstate(over="ignore"):
+            exponent = np.clip(smooth * (edge_loc - wav), -700.0, 700.0)
+            heaviside = b / (1.0 + np.exp(exponent))
+        baseline = _poly_baseline(coeffs, wav) + heaviside
+        return baseline + _gaussian_dips(wav, theta[order + 4:order + 8])
+
+    def prior_transform_fn(wav_min, wav_max, r_min, r_max):
+        span = r_max - r_min
+        edge_loc_ppf = _step_loc_prior_ppf(wav_min, wav_max, step_loc_prior_mean,
+                                              step_loc_prior_std, step_loc_min, step_loc_max)
+        def prior_transform(u):
+            theta = np.empty(order + 8)
+            theta[:order + 1] = _poly_coeff_prior(u[:order + 1], r_min, r_max)
+            theta[order + 1] = edge_loc_ppf(u[order + 1])  # edge_loc
+            theta[order + 2] = SMOOTH_MIN_DEFAULT + u[order + 2] * (
+                SMOOTH_MAX_DEFAULT - SMOOTH_MIN_DEFAULT
+            )  # smooth
+            theta[order + 3] = -span + u[order + 3] * (2.0 * span)  # b, signed
+            theta[order + 4:order + 8] = _dip_prior(u[order + 4:order + 8], r_min, r_max)
+            return theta
+        return prior_transform
+
+    return Model(f"poly{order}_heaviside_w_gaussians", param_names, model_fn, prior_transform_fn,
+                   vre_wavelength_param_index=order + 1)
+
+
 def _make_double_step_model(poly_order=POLY_ORDER_DEFAULT, step_loc_prior_mean=None,
                                step_loc_prior_std=None, step_loc_min=None, step_loc_max=None):
     """double_step ignores poly_order (its shape is fixed at 5 parameters) -- accepted
@@ -680,6 +802,8 @@ MODEL_REGISTRY = {
     "poly": _make_poly_model,
     "poly_step": _make_poly_step_model,
     "poly_heaviside": _make_poly_heaviside_model,
+    "poly_step_w_gaussians": _make_poly_step_w_gaussians_model,
+    "poly_heaviside_w_gaussians": _make_poly_heaviside_w_gaussians_model,
 }
 MODEL_DEFAULT = "double_step"
 
@@ -1486,14 +1610,16 @@ def main(source="rotational", rotation_mode="tidally_locked", variant="glint_on"
     )
     if model_name == "double_step" and poly_order != POLY_ORDER_DEFAULT:
         print(f"  (--poly-order={poly_order} has no effect on --model=double_step, "
-              f"only poly/poly_step/poly_heaviside)", flush=True)
+              f"only poly/poly_step/poly_heaviside/poly_step_w_gaussians/"
+              f"poly_heaviside_w_gaussians)", flush=True)
     if model.vre_wavelength_param_index is None and any(
         v is not None for v in
         (step_loc_prior_mean, step_loc_prior_std, step_loc_min, step_loc_max)
     ):
         print(f"  (--step-loc-prior-mean/--step-loc-prior-std/--step-loc-min/"
               f"--step-loc-max have no effect on --model={model_name} (no step-location "
-              f"parameter), only double_step/poly_step/poly_heaviside)", flush=True)
+              f"parameter), only double_step/poly_step/poly_heaviside/"
+              f"poly_step_w_gaussians/poly_heaviside_w_gaussians)", flush=True)
 
     print(f"Loading {source} grid (variant={variant}, quantity={quantity}, "
           f"surface_model={surface_model})...", flush=True)
@@ -1790,19 +1916,24 @@ if __name__ == "__main__":
         "--model", choices=list(MODEL_REGISTRY.keys()), default=MODEL_DEFAULT,
         help="Which parameterization to fit: 'double_step' (hard 3-level/2-break step), "
              "'poly' (Nth-order polynomial, no feature), 'poly_step' (poly + a hard "
-             "2-param step), or 'poly_heaviside' (poly + a smooth 3-param logistic "
-             "step, Brandt 2014's form). See the module-level MODEL_REGISTRY comment "
-             "for the full comparison; run once per --model against the same grid/"
-             "--sigma-mode and compare model_comparison_summary.csv rows.",
+             "2-param step), 'poly_heaviside' (poly + a smooth 3-param logistic step, "
+             "Brandt 2014's form), or 'poly_step_w_gaussians'/"
+             "'poly_heaviside_w_gaussians' (poly_step/poly_heaviside + two Gaussian "
+             "absorption dips at fixed centers DIP_CENTERS = 1.45um, 1.94um -- only "
+             "each dip's depth/width are fit). See the module-level MODEL_REGISTRY "
+             "comment for the full comparison; run once per --model against the same "
+             "grid/--sigma-mode and compare model_comparison_summary.csv rows.",
     )
     parser.add_argument(
         "--poly-order", type=int, default=POLY_ORDER_DEFAULT,
-        help="Polynomial order for --model=poly/poly_step/poly_heaviside (ignored for "
+        help="Polynomial order for --model=poly/poly_step/poly_heaviside/"
+             "poly_step_w_gaussians/poly_heaviside_w_gaussians (ignored for "
              f"double_step). Default {POLY_ORDER_DEFAULT}.",
     )
     parser.add_argument(
         "--step-loc-prior-mean", type=float, default=None,
-        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+        help="Only used when --model=double_step/poly_step/poly_heaviside/"
+             "poly_step_w_gaussians/poly_heaviside_w_gaussians: optional "
              "NORMAL prior mean (um) for the model's step-location parameter (double_"
              "step's lam1, poly_step's step_loc, poly_heaviside's edge_loc). Must be "
              "given together with --step-loc-prior-std, or neither. Combines "
@@ -1813,13 +1944,15 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--step-loc-prior-std", type=float, default=None,
-        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+        help="Only used when --model=double_step/poly_step/poly_heaviside/"
+             "poly_step_w_gaussians/poly_heaviside_w_gaussians: optional "
              "NORMAL prior std (um) for the step-location parameter. Must be given "
              "together with --step-loc-prior-mean, or neither.",
     )
     parser.add_argument(
         "--step-loc-min", type=float, default=None,
-        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+        help="Only used when --model=double_step/poly_step/poly_heaviside/"
+             "poly_step_w_gaussians/poly_heaviside_w_gaussians: optional "
              "HARD LOWER LIMIT (um) on the step-location parameter, independent of "
              "--step-loc-prior-mean/--step-loc-prior-std -- with no normal prior this "
              "makes it ~ Uniform(step_loc_min, step_loc_max) instead of the full fit "
@@ -1829,7 +1962,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--step-loc-max", type=float, default=None,
-        help="Only used when --model=double_step/poly_step/poly_heaviside: optional "
+        help="Only used when --model=double_step/poly_step/poly_heaviside/"
+             "poly_step_w_gaussians/poly_heaviside_w_gaussians: optional "
              "HARD UPPER LIMIT (um) on the step-location parameter -- see "
              "--step-loc-min. Default: not set (the fit's wav_max).",
     )
