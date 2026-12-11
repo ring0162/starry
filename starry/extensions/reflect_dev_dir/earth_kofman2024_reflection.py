@@ -387,6 +387,73 @@ def build_earth_spectralmap(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  SH → pixel-space back-projection
+# ══════════════════════════════════════════════════════════════════════════════
+
+def specmap_to_pixel_cube(smap, nlat: int = 91, nlon: int = 144) -> np.ndarray:
+    """Back-project SpectralMap SH coefficients onto an equirectangular grid.
+
+    Uses ``starry.Map.intensity_design_matrix`` to evaluate every spherical
+    harmonic basis function at each (lat, lon) centre point, then multiplies
+    by the stored SH coefficients and per-wavelength amplitudes.
+
+    Parameters
+    ----------
+    smap : SpectralMap
+        The constructed spectral map (must have already called
+        ``get_specmap()`` so that ``smap.fullspecmap`` is populated).
+    nlat : int
+        Number of latitude bins (pixel-centred, spanning −90° to +90°).
+        Default 91.
+    nlon : int
+        Number of longitude bins (pixel-centred, spanning −180° to +180°).
+        Default 144.
+
+    Returns
+    -------
+    cube : ndarray, float64, shape (nwav, nlat, nlon)
+        Albedo in each pixel for every wavelength.  Values are clipped to
+        ≥ 0.  The latitude axis runs south-to-north; longitude runs
+        west-to-east starting at −180°.
+    """
+    fullspecmap = smap.fullspecmap
+
+    # ── Equirectangular pixel-centred grid ────────────────────────────────
+    lat_centers = np.linspace(-90.0,  90.0,  nlat)
+    lon_centers = np.linspace(-180.0, 180.0, nlon, endpoint=False)
+    lons2d, lats2d = np.meshgrid(lon_centers, lat_centers)   # (nlat, nlon)
+    lats_flat = lats2d.ravel()
+    lons_flat = lons2d.ravel()
+
+    # ── Design matrix P : (nlat*nlon, (ydeg+1)^2) ────────────────────────
+    # intensity_design_matrix ignores map coefficients; it only evaluates
+    # SH basis functions at the supplied coordinates.
+    tmp = starry.Map(ydeg=smap.ydeg)
+    P = np.array(
+        tmp.intensity_design_matrix(lat=lats_flat, lon=lons_flat)
+    )  # (nlat*nlon, n_coeffs)
+
+    # ── SH coefficients from the spectral map ─────────────────────────────
+    y_all   = np.array(fullspecmap.y)    # (n_coeffs, nwav)  or  (nwav, n_coeffs)
+    amp_all = np.array(fullspecmap.amp)  # (nwav,)
+    n_coeffs = (smap.ydeg + 1) ** 2
+    # Normalise to (n_coeffs, nwav) regardless of internal storage order
+    if y_all.shape[0] == n_coeffs:
+        Y = y_all           # already (n_coeffs, nwav)
+    else:
+        Y = y_all.T         # transpose to (n_coeffs, nwav)
+
+    # ── Back-project: P @ Y → (nlat*nlon, nwav), scale by amp ────────────
+    pixels = (P @ Y) * amp_all[np.newaxis, :]   # (nlat*nlon, nwav)
+    pixels = np.clip(pixels, 0.0, None)
+
+    # Reshape → (nwav, nlat, nlon)
+    nwav = len(amp_all)
+    cube = pixels.reshape(nlat, nlon, nwav).transpose(2, 0, 1)
+    return cube.astype(np.float64)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  Core computation
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -406,8 +473,8 @@ def compute_quadrature_spectra(
     Parameters
     ----------
     wav : array or None
-        Wavelength grid in microns.  Defaults to the paper's R=70 grid over
-        0.30–1.00 μm (UV to near-IR, matching the HWO simulation range).
+        Wavelength grid in microns.  Defaults to an R=70 grid over
+        0.40–2.00 μm (visible + near-IR).
     utc_hours : array or None
         UTC times (decimal hours) for the 9 configurations.  Defaults to
         UTC_HOURS defined at the top of this module.
@@ -448,7 +515,7 @@ def compute_quadrature_spectra(
     """
     # ── wavelength grid ────────────────────────────────────────────────────
     if wav is None:
-        wav = wav_grid_from_R(R=70, wav_min=0.30, wav_max=1.00)
+        wav = wav_grid_from_R(R=70, wav_min=0.40, wav_max=2.00)
     wav = np.asarray(wav, dtype=float)
 
     if utc_hours is None:
@@ -473,7 +540,7 @@ def compute_quadrature_spectra(
             wav,
             map_path=map_source,
             ydeg=ydeg,
-            smoothing=1.5,
+            smoothing=None,   # use starry default: 1/ydeg ≈ 0.05 for ydeg=20
             roughness=0.0,
         )
     else:
@@ -482,6 +549,12 @@ def compute_quadrature_spectra(
 
     specmap = smap.get_specmap(plot_scalar=plot_scalar)
 
+    # ── back-project SH map to pixel space ────────────────────────────────
+    print("  Back-projecting SH coefficients to pixel space (91 × 144) …")
+    pixel_cube = specmap_to_pixel_cube(smap, nlat=91, nlon=144)
+    print(f"  pixel_cube shape: {pixel_cube.shape}  "
+          f"(nwav={pixel_cube.shape[0]}, nlat=91, nlon=144)")
+
     # ── set summer-solstice obliquity ──────────────────────────────────────
     # p_inc = 90°: spin axis lies in the plane of sky (edge-on equatorial view)
     # obl   = +23.44°: in starry the obliquity rotates the pole from +y (north
@@ -489,6 +562,10 @@ def compute_quadrature_spectra(
     #          obl > 0 tilts the north pole toward the star → summer solstice.
     specmap.inc = P_INC_EARTH   # 90°
     specmap.obl = OBL_EARTH     # +23.44°
+
+    # Mirror the same geometry onto the scalar map so viz renders correctly
+    smap.scalarmap.inc = P_INC_EARTH
+    smap.scalarmap.obl = OBL_EARTH
 
     # ── quadrature geometry ────────────────────────────────────────────────
     xs = float(DIST_RP)     # star in +x direction, distance = 1 AU in Rp units
@@ -552,9 +629,12 @@ def compute_quadrature_spectra(
         "theta":        thetas,
         "utc_hours":    utc_hours,
         "utc_labels":   utc_labels,
-        # Keep specmap and geometry for downstream rendering
+        # Keep specmap, scalarmap host, and geometry for downstream rendering
         "specmap":      specmap,
+        "smap":         smap,
         "xs": xs, "ys": ys, "zs": zs, "rs": rs,
+        # (nwav, 91, 144) equirectangular albedo cube from SH back-projection
+        "pixel_cube":   pixel_cube,
     }
 
 
@@ -609,18 +689,14 @@ def plot_spectra(result: dict, save_path: str | None = None) -> plt.Figure:
 
 def _render_disk_rgb(
     specmap,
-    wav:   np.ndarray,
-    theta: float,
-    xs: float, ys: float, zs: float, rs: float,
-    res:   int = 150,
+    wav:        np.ndarray,
+    theta:      float,
+    xs: float = 0.0, ys: float = 0.0, zs: float = 0.0, rs: float = 0.0,
+    res:        int  = 150,
+    illuminated: bool = True,
 ) -> np.ndarray:
     """
     Render a single RGB disk image of the planet using starry's render method.
-
-    The spectral map is sampled at three wavelengths representing the blue
-    (450 nm), green (550 nm), and red (700 nm) channels.  These lie within
-    the 300–1000 nm simulation range and span the spectral features of
-    interest (ocean absorption, VRE).
 
     Parameters
     ----------
@@ -631,15 +707,20 @@ def _render_disk_rgb(
     theta : float
         Map rotation angle in degrees for this observation epoch.
     xs, ys, zs, rs : float
-        Star position (Rp units) and radius (Rp).
+        Star position (Rp units) and radius (Rp).  Only used when
+        ``illuminated=True``.
     res : int
         Pixel resolution of the output square image.
+    illuminated : bool
+        If ``True`` (default), render with the illumination source so that
+        the star-lit half is shown.  If ``False``, render without
+        illumination — the full visible disk albedo pattern — useful for
+        verifying the SH map geography.
 
     Returns
     -------
     rgb : ndarray, float32, shape (res, res, 3)
-        sRGB image in [0, 1].  Off-disk pixels are 0.  The image uses
-        the same orientation as starry renders: north is up when obl=0.
+        sRGB image in [0, 1].  NaN / off-disk pixels are 0.
     """
     wav = np.asarray(wav)
 
@@ -648,22 +729,57 @@ def _render_disk_rgb(
     idx_bgr    = [int(np.argmin(np.abs(wav - w))) for w in wav_bgr_um]
 
     try:
-        # specmap.render() for a spectral map (nw > 1) returns (nw, res, res)
-        cube = np.array(
-            specmap.render(theta=theta, xs=xs, ys=ys, zs=zs, rs=rs, res=res),
-            dtype=np.float64,
-        )
-
-        if cube.ndim == 3:
-            # (nwav, res, res) — expected for spectral map
-            b = cube[idx_bgr[0]]
-            g = cube[idx_bgr[1]]
-            r = cube[idx_bgr[2]]
-        elif cube.ndim == 2:
-            # Scalar map fallback: replicate as grey
-            b = g = r = cube
+        if illuminated:
+            cube = np.array(
+                specmap.render(theta=theta, xs=xs, ys=ys, zs=zs, rs=rs, res=res),
+                dtype=np.float64,
+            )
         else:
-            raise ValueError(f"Unexpected render shape {cube.shape}")
+            # Map-view: copy SH coefficients into temporary *emissive* maps
+            # (reflected=False) at each of the three BGR wavelengths and render
+            # those.  Emissive maps need no light source, so the output is a
+            # direct pixel-level readout of the SH albedo pattern — the most
+            # reliable way to verify geographic content without illumination
+            # physics interfering.
+            #
+            # Extract all SH coefficients as plain numpy arrays first to avoid
+            # theano dimension mismatches: specmap[1:, :, wi] returns shape
+            # (n_coeffs, 1) in theano non-lazy mode, but tmp[1:, :] expects
+            # shape (n_coeffs,).  Using np.array(specmap.y) sidesteps the
+            # theano graph entirely.
+            y_all   = np.array(specmap.y)    # force numpy, avoid theano
+            amp_all = np.array(specmap.amp)  # (nw,)
+            n_coeffs = (specmap.ydeg + 1) ** 2
+            # Determine axis layout returned by starry spectral map
+            if y_all.shape[0] == n_coeffs:
+                # shape (n_coeffs, nw): coefficients on axis 0
+                def _coeff(wi): return y_all[1:, wi].ravel()
+            else:
+                # shape (nw, n_coeffs): wavelengths on axis 0
+                def _coeff(wi): return y_all[wi, 1:].ravel()
+            planes = []
+            for wi in idx_bgr:
+                tmp        = starry.Map(ydeg=specmap.ydeg)
+                tmp.amp    = float(amp_all[wi])
+                tmp[1:, :] = _coeff(wi)
+                planes.append(
+                    np.array(tmp.render(theta=theta, res=res), dtype=np.float64)
+                )
+            # planes = [blue_img, green_img, red_img], each (res, res)
+            b, g, r = planes[0], planes[1], planes[2]
+            cube    = None    # signal that b/g/r are already extracted
+
+        if cube is not None:
+            if cube.ndim == 3:
+                # (nwav, res, res) — expected for spectral map
+                b = cube[idx_bgr[0]]
+                g = cube[idx_bgr[1]]
+                r = cube[idx_bgr[2]]
+            elif cube.ndim == 2:
+                # Scalar map fallback: replicate as grey
+                b = g = r = cube
+            else:
+                raise ValueError(f"Unexpected render shape {cube.shape}")
 
     except Exception as exc:
         print(f"\n  [disk render failed: {exc}]")
@@ -672,15 +788,28 @@ def _render_disk_rgb(
     # ── Assemble (res, res, 3) in R-G-B order ────────────────────────────────
     rgb = np.dstack([r, g, b]).astype(np.float32)
 
-    # ── Normalise: scale all channels together to preserve colour ratios ─────
-    illuminated = rgb[rgb > 0]
-    vmax = float(np.nanpercentile(illuminated, 99.5)) if illuminated.size else 1.0
-    rgb  = np.clip(rgb / max(vmax, 1e-10), 0.0, 1.0)
+    if illuminated:
+        # Illuminated row: scale all channels together so colour ratios
+        # (relative reflectance) are preserved, normalise to 99.5th percentile.
+        valid = rgb[rgb > 0]
+        vmax  = float(np.nanpercentile(valid, 99.5)) if valid.size else 1.0
+        rgb   = np.clip(rgb / max(vmax, 1e-10), 0.0, 1.0)
+    else:
+        # Map-view row: per-channel linear stretch to [0, 1] so that the
+        # full dynamic range ocean (dark) → snow (bright) is visible.
+        for ch in range(3):
+            cmin = float(np.nanmin(rgb[:, :, ch]))
+            cmax = float(np.nanmax(rgb[:, :, ch]))
+            dyn  = cmax - cmin
+            if dyn > 1e-10:
+                rgb[:, :, ch] = (rgb[:, :, ch] - cmin) / dyn
+            else:
+                rgb[:, :, ch] = 0.0
 
     # ── Gamma correction (sRGB γ ≈ 0.45) for perceptually linear display ─────
     rgb = np.power(np.maximum(rgb, 0.0), 0.45).astype(np.float32)
 
-    # ── Set off-disk pixels to black ─────────────────────────────────────────
+    # ── Set off-disk / NaN pixels to black ───────────────────────────────────
     rgb = np.nan_to_num(rgb, nan=0.0)
 
     return rgb
@@ -692,36 +821,33 @@ def plot_disks_and_spectra(
     disk_res:  int = 150,
 ) -> plt.Figure:
     """
-    Validation figure replicating the style of Kofman et al. (2024) Figure 5:
+    Validation figure with three panels:
 
-    - **Top row** : rendered RGB disk of the planet at each of the 9 UTC
-      snapshots, showing the illuminated hemisphere and surface geography as
-      modelled by the starry SH map.
-    - **Bottom panel** : normalised albedo spectra (one line per UTC time).
-
-    Each disk is rendered using :func:`_render_disk_rgb` at B / G / R
-    wavelengths so that ocean (dark blue), land (brownish), and snow/cloud
-    (white) are visually distinguishable.  The UTC time and sub-stellar
-    longitude are annotated above and below each disk.
+    - **Row 1 — SH map view** : ``specmap.render(theta=θ)`` with no
+      illumination source.  Shows the full visible hemisphere of the SH
+      albedo map at the rotational angle corresponding to each UTC time.
+      Use this to verify map geography and confirm which longitude faces
+      the observer.
+    - **Row 2 — Illuminated disk** : ``specmap.render(theta=θ, xs=…)``
+      with the quadrature illumination geometry.  Shows the star-lit half
+      as seen from the observer.
+    - **Bottom panel** : normalised albedo spectra (one curve per UTC).
 
     Parameters
     ----------
     result : dict
-        Return value of :func:`compute_quadrature_spectra`.  Must contain
-        the ``'specmap'`` key (present when called from the standard
-        workflow).
+        Return value of :func:`compute_quadrature_spectra`.
     save_path : str, optional
-        File path for the saved figure (PNG / PDF).  If ``None``, the
-        figure is returned but not saved.
+        Output file path (PNG / PDF).
     disk_res : int
-        Pixel resolution for each disk render.  150 is a good balance
-        between quality and speed (~5–15 s per render on a laptop CPU).
+        Pixel resolution per disk render (default 150).
 
     Returns
     -------
     matplotlib.figure.Figure
     """
     specmap = result["specmap"]
+    smap    = result["smap"]
     wav     = result["wav"]
     xs, ys, zs, rs = result["xs"], result["ys"], result["zs"], result["rs"]
     n       = len(result["utc_labels"])
@@ -730,77 +856,88 @@ def plot_disks_and_spectra(
     lons    = result["subsolar_lon"]
     wav_nm  = wav * 1000.0              # μm → nm
 
-    # ── Render all disk images ────────────────────────────────────────────────
-    print(f"\nRendering {n} disk images (res={disk_res}) …")
-    disks = []
-    for theta, lbl in zip(thetas, labels):
-        print(f"  {lbl} UTC  (θ={theta:+.1f}°) …", end=" ", flush=True)
-        disks.append(
-            _render_disk_rgb(specmap, wav, theta, xs, ys, zs, rs, res=disk_res)
-        )
-        print("done")
-
-    # ── Per-UTC colours (plasma palette, matching plot_spectra) ───────────────
+    # ── Per-UTC colours ───────────────────────────────────────────────────────
     colors = plt.cm.plasma(np.linspace(0.10, 0.92, n))
 
     # ── Figure layout ─────────────────────────────────────────────────────────
-    # Top band: n disks side-by-side.  Bottom band: spectra panel.
-    fig = plt.figure(figsize=(14, 7.5), facecolor="black")
+    # Three horizontal bands: map-view | illuminated | spectra
+    fig = plt.figure(figsize=(14, 10.5), facecolor="black")
 
-    disk_h   = 0.37          # fraction of figure height for disk row
-    disk_top = 0.97
-    disk_bot = disk_top - disk_h
-    w_each   = 1.0 / n
-    pad      = 0.003          # horizontal padding between disks
+    disk_h  = 0.25          # height fraction per disk row
+    row1_bot = 0.71          # top of figure → map-view row
+    row2_bot = 0.43          # illuminated row
+    spec_bot = 0.05          # spectra panel
+    spec_h   = 0.32
+    w_each  = 1.0 / n
+    pad     = 0.003
 
-    ax_disks = [
-        fig.add_axes(
-            [i * w_each + pad, disk_bot, w_each - 2 * pad, disk_h],
-            facecolor="black",
-        )
+    ax_map   = [
+        fig.add_axes([i * w_each + pad, row1_bot, w_each - 2 * pad, disk_h],
+                     facecolor="black")
         for i in range(n)
     ]
+    ax_illum = [
+        fig.add_axes([i * w_each + pad, row2_bot, w_each - 2 * pad, disk_h],
+                     facecolor="black")
+        for i in range(n)
+    ]
+    ax_spec = fig.add_axes([0.07, spec_bot, 0.91, spec_h], facecolor="#080808")
 
-    # Bottom spectra panel (leaves room for axis labels)
-    ax_spec = fig.add_axes([0.07, 0.055, 0.91, 0.32], facecolor="#080808")
-
-    # ── Off-disk mask for circular boundary ───────────────────────────────────
-    xi = np.linspace(-1, 1, disk_res)
-    xx, yy = np.meshgrid(xi, xi)
-    off_disk = (xx ** 2 + yy ** 2) > 1.0
-
-    # ── Draw disks ────────────────────────────────────────────────────────────
-    for i, (ax, rgb, lbl, lon) in enumerate(
-        zip(ax_disks, disks, labels, lons)
-    ):
-        img = rgb.copy()
-        img[off_disk] = 0.0          # enforce circular boundary
-
-        ax.imshow(
-            img, origin="upper", interpolation="bilinear",
-            extent=[-1, 1, -1, 1], aspect="equal",
+    # ── Row labels (left margin) ──────────────────────────────────────────────
+    for row_bot, txt in [(row1_bot + disk_h / 2, "SH MAP\n(face-on)"),
+                         (row2_bot + disk_h / 2, "ILLUMINATED\n(reflected)")]:
+        fig.text(
+            0.003, row_bot, txt,
+            ha="left", va="center", rotation=90,
+            fontsize=7, color="0.45",
         )
-        ax.set_xlim(-1.12, 1.12)
-        ax.set_ylim(-1.12, 1.12)
-        ax.set_facecolor("black")
-        ax.set_xticks([]); ax.set_yticks([])
-        for sp in ax.spines.values():
-            sp.set_visible(False)
 
+    # ── Row 1: SH map view (geographic albedo, no illumination shadow) ────────
+    print(f"\nRendering {n} × 2 disk images via scalarmap.show() …")
+    for i, (ax, theta) in enumerate(zip(ax_map, thetas)):
+        print(f"  Row1  {labels[i]} UTC  (θ={theta:+.1f}°) …", end=" ", flush=True)
+        try:
+            smap.scalarmap.show(
+                theta=theta, ax=ax,
+                illuminate=False,
+                projection="ortho",
+                grid=False, colorbar=False,
+                res=disk_res,
+            )
+        except Exception as exc:
+            print(f"[failed: {exc}]", end=" ")
         # UTC label above the disk
-        ax.text(
-            0, 1.10, lbl,
-            transform=ax.transData, ha="center", va="bottom",
-            fontsize=9, fontweight="bold", color=colors[i],
-        )
-        # Sub-stellar longitude below the disk
-        ax.text(
-            0, -1.10, f"{lon:+.0f}°",
-            transform=ax.transData, ha="center", va="top",
-            fontsize=7, color="0.50",
-        )
+        ax.text(0,  1.08, labels[i],
+                transform=ax.transData, ha="center", va="bottom",
+                fontsize=8, fontweight="bold", color=colors[i])
+        # Rotation angle below the disk
+        ax.text(0, -1.08, f"θ = {theta:+.0f}°",
+                transform=ax.transData, ha="center", va="top",
+                fontsize=6.5, color="0.45")
+        print("done")
 
-    # ── Draw spectra ──────────────────────────────────────────────────────────
+    # ── Row 2: illuminated reflected flux ─────────────────────────────────────
+    for i, (ax, theta, lon) in enumerate(zip(ax_illum, thetas, lons)):
+        print(f"  Row2  {labels[i]} UTC  (θ={theta:+.1f}°) …", end=" ", flush=True)
+        try:
+            smap.scalarmap.show(
+                theta=theta,
+                xs=xs, ys=ys, zs=zs, rs=rs,
+                ax=ax,
+                illuminate=True,
+                projection="ortho",
+                grid=False, colorbar=False,
+                res=disk_res,
+            )
+        except Exception as exc:
+            print(f"[failed: {exc}]", end=" ")
+        # Sub-stellar longitude below the disk
+        ax.text(0, -1.08, f"{lon:+.0f}°",
+                transform=ax.transData, ha="center", va="top",
+                fontsize=7, color="0.50")
+        print("done")
+
+    # ── Spectra ───────────────────────────────────────────────────────────────
     albedo = result["albedo"]
     for i in range(n):
         ax_spec.plot(
@@ -810,8 +947,8 @@ def plot_disks_and_spectra(
         )
 
     ax_spec.axvspan(700, 760, alpha=0.10, color="limegreen", label="VRE")
-    ax_spec.set_xlabel("Wavelength  [nm]",        fontsize=10, color="0.70")
-    ax_spec.set_ylabel("Relative albedo",          fontsize=10, color="0.70")
+    ax_spec.set_xlabel("Wavelength  [nm]",   fontsize=10, color="0.70")
+    ax_spec.set_ylabel("Relative albedo",     fontsize=10, color="0.70")
     ax_spec.tick_params(colors="0.55", labelsize=8)
     for sp in ax_spec.spines.values():
         sp.set_color("0.25")
@@ -880,8 +1017,8 @@ if __name__ == "__main__":
     )
     _args = parser.parse_args()
 
-    # ── wavelength grid: R=70, 300–1000 nm (matches paper's HWO simulations)
-    wav = wav_grid_from_R(R=70, wav_min=0.30, wav_max=1.00)
+    # ── wavelength grid: R=70, 400–2000 nm (visible + near-IR)
+    wav = wav_grid_from_R(R=70, wav_min=0.40, wav_max=2.00)
 
     print("=" * 64)
     print("  Earth quadrature spectra — Kofman et al. (2024) starry analog")
@@ -908,10 +1045,18 @@ if __name__ == "__main__":
 
     # ── Save arrays ──────────────────────────────────────────────────────────
     os.makedirs(_args.output_dir, exist_ok=True)
-    np.save(os.path.join(_args.output_dir, "earth_kofman_flux.npy"),    result_cf["flux"])
-    np.save(os.path.join(_args.output_dir, "earth_kofman_albedo.npy"),  result_cf["albedo"])
-    np.save(os.path.join(_args.output_dir, "earth_kofman_wav.npy"),     result_cf["wav"])
-    print(f"\nArrays saved → {_args.output_dir}/earth_kofman_{{flux,albedo,wav}}.npy")
+    np.save(os.path.join(_args.output_dir, "earth_kofman_flux.npy"),       result_cf["flux"])
+    np.save(os.path.join(_args.output_dir, "earth_kofman_albedo.npy"),     result_cf["albedo"])
+    np.save(os.path.join(_args.output_dir, "earth_kofman_wav.npy"),        result_cf["wav"])
+    np.save(os.path.join(_args.output_dir, "earth_kofman_pixel_cube.npy"), result_cf["pixel_cube"])
+    np.save(os.path.join(_args.output_dir, "kofman_wavelengths.npy"),      result_cf["wav"])
+    print(f"\nArrays saved → {_args.output_dir}/")
+    print(f"  earth_kofman_flux.npy        {result_cf['flux'].shape}")
+    print(f"  earth_kofman_albedo.npy      {result_cf['albedo'].shape}")
+    print(f"  earth_kofman_wav.npy         {result_cf['wav'].shape}")
+    print(f"  kofman_wavelengths.npy       {result_cf['wav'].shape}  (wavelength grid [μm])")
+    print(f"  earth_kofman_pixel_cube.npy  {result_cf['pixel_cube'].shape}  "
+          f"(nwav × nlat × nlon)")
 
     # ── Summary table ────────────────────────────────────────────────────────
     print("\n── Summary ──────────────────────────────────────────────────────")

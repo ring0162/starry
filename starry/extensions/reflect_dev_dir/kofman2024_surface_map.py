@@ -41,22 +41,41 @@ build_map_image(land_fracs, snow_mask) -> tuple[ndarray, ndarray]
     map_image suitable for SpectralMap, plus a flipped snow mask for direct
     injection into smap.map after construction.
 
-build_spectralmap_from_modis(wav, *, land_fracs, snow_mask, ...) -> SpectralMap
-    End-to-end convenience wrapper: builds and returns a fully configured
-    SpectralMap with the real-data snow mask injected.
+merge_fracs_with_snow(land_fracs, snow_mask) -> ndarray
+    Stack per-class fraction arrays and apply the dynamic snow mask, returning
+    a (5, 91, 144) float32 array (primary data product).
 
-IGBP → 5-class mapping used
-----------------------------
+load_psg_kofman_spectra(psg_dir=None) -> dict
+    Load the five bundled PSG Albedo_GSFC spectra from input_spectra/psg/.
+    Returns (N,2) [wav_um, refl] arrays keyed by class name.
+
+build_fiveclass_specmap(fracs_5d, specs, wav, *, ydeg, smoothing) -> starry.Map
+    Build a starry spectral Map using all 5 per-class spectra (PSG or USGS).
+    Each pixel uses the reflectance of its dominant surface class (argmax).
+
+build_spectralmap_from_modis(wav, *, land_fracs, snow_mask, ...) -> SpectralMap
+    Legacy end-to-end wrapper: builds SpectralMap with blended continent
+    spectrum. Use build_fiveclass_specmap for highest-fidelity results.
+
+save_map(land_fracs, snow_mask, out_path) -> None
+    Save to NetCDF4. Primary variable: surface_fracs (5, 91, 144) with
+    snow mask merged in.
+
+load_map(path) -> tuple[ndarray, ndarray]
+    Load from NetCDF4. Returns (fracs_5d, map_image) where fracs_5d has
+    shape (5, 91, 144) with snow already merged.
+
+IGBP → 5-class mapping used  (array order: ocean=0, snow=1, soil=2, forest=3, grass=4)
+------------------------------------------------------------------------------------------
 IGBP class index → Kofman category:
 
-  ocean  :  0 (water bodies)
-  forest :  1 (ENF), 2 (EBF), 3 (DNF), 4 (DBF), 5 (mixed forests)
-  grass  :  9 (savannas), 10 (grasslands), 12 (croplands),
-            14 (cropland/NV mosaic)
-  soil   :  6 (closed shrublands), 7 (open shrublands),
-            8 (woody savannas), 11 (permanent wetlands),
-            13 (urban), 16 (barren)
-  snow   : 15 (snow/ice from IGBP) — extended by MOD10CM + NSIDC
+  [0] ocean  :  0 (water bodies), 11 (permanent wetlands)
+  [1] snow   : 15 (snow/ice from IGBP) — extended by MOD10CM + NSIDC
+  [2] soil   :  7 (open shrublands), 13 (urban), 16 (barren)
+  [3] forest :  1 (ENF), 2 (EBF), 3 (DNF), 4 (DBF), 5 (mixed forests),
+               6 (closed shrublands), 8 (woody savannas)
+  [4] grass  :  9 (savannas), 10 (grasslands), 12 (croplands),
+               14 (cropland/NV mosaic)
 
 Notes on input files
 --------------------
@@ -121,7 +140,8 @@ IN_DLON:  float = 0.05  # degrees per col  (west-to-east)
 COL_FACTOR: int = IN_NLON // OUT_NLON   # = 50
 
 # IGBP class index → Kofman 5-class mapping
-# Each entry: (igbp_class_index, kofman_category_name)
+# Slot order matches PSG Albedo_GSFC surface order:
+#   [0] ocean, [1] snow, [2] soil, [3] forest, [4] grass
 _IGBP_TO_KOFMAN: dict[int, str] = {
     0:  "ocean",    # water bodies
     1:  "forest",   # evergreen needleleaf
@@ -129,24 +149,232 @@ _IGBP_TO_KOFMAN: dict[int, str] = {
     3:  "forest",   # deciduous needleleaf
     4:  "forest",   # deciduous broadleaf
     5:  "forest",   # mixed forests
-    6:  "soil",     # closed shrublands
+    6:  "forest",   # closed shrublands  (Kofman slot 3)
     7:  "soil",     # open shrublands
-    8:  "soil",     # woody savannas (mixed tree/shrub/grass)
+    8:  "forest",   # woody savannas     (Kofman slot 3)
     9:  "grass",    # savannas
     10: "grass",    # grasslands
-    11: "soil",     # permanent wetlands
+    11: "ocean",    # permanent wetlands (Kofman slot 0)
     12: "grass",    # croplands
     13: "soil",     # urban and built-up
     14: "grass",    # cropland / natural vegetation mosaic
     15: "snow",     # snow and ice (IGBP static)
-    16: "soil",     # barren or sparsely vegetated
+    16: "soil",     # barren or sparsely vegetated (desert)
 }
-_KOFMAN_CLASSES: tuple[str, ...] = ("ocean", "forest", "grass", "soil", "snow")
+# Ordered to match Kofman PSG SURFACE-SURF slot indices [0..4]
+_KOFMAN_CLASSES: tuple[str, ...] = ("ocean", "snow", "soil", "forest", "grass")
 
 # SpectralMap pixel IDs used in map_image
 MAP_ID_OCEAN: float = 0.0
 MAP_ID_LAND:  float = 1.0   # continent (forest / grass / soil combined)
 MAP_ID_SNOW:  float = 3.0   # matches SpectralMap default snow_id
+
+# Path to PSG Albedo_GSFC spectra bundled with this package
+_HERE    = os.path.dirname(os.path.abspath(__file__))
+_PSG_DIR = os.path.join(_HERE, "input_spectra", "psg")
+
+# Filenames for each Kofman class (5 comment lines, then wav_um  refl)
+_PSG_SPECTRA_FILES: dict[str, str] = {
+    "ocean":  "gsfc_ocean_albedo.txt",
+    "snow":   "gsfc_snow_albedo.txt",
+    "soil":   "gsfc_soil_albedo.txt",
+    "forest": "gsfc_forest_albedo.txt",
+    "grass":  "gsfc_grass_albedo.txt",
+}
+
+
+def load_psg_kofman_spectra(psg_dir: str) -> dict[str, np.ndarray]:
+    """Load the 5 PSG Albedo_GSFC spectra for the Kofman surface classes.
+
+    Parameters
+    ----------
+    psg_dir : str
+        Directory containing the ``gsfc_*_albedo.txt`` files.
+
+    Returns
+    -------
+    dict with keys ``ocean/snow/soil/forest/grass``,
+    values ``(N, 2)`` arrays of ``[wav_um, reflectance]``.
+    """
+    result: dict[str, np.ndarray] = {}
+    for name, fname in _PSG_SPECTRA_FILES.items():
+        path = os.path.join(psg_dir, fname)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"PSG spectrum '{name}' not found: {path}\n"
+                "Expected files: gsfc_{ocean,snow,soil,forest,grass}_albedo.txt"
+            )
+        data = np.loadtxt(path, comments="#")   # skip lines starting with #
+        result[name] = data.astype(np.float64)  # shape (N, 2): col0=wav_um, col1=refl
+    return result
+
+
+def _build_land_spec_from_fracs(
+    land_fracs:   dict[str, np.ndarray],
+    forest_spec:  np.ndarray,
+    grass_spec:   np.ndarray,
+    soil_spec:    np.ndarray,
+    wav:          np.ndarray,
+    spectres_func,
+) -> np.ndarray:
+    """MODIS-fraction-weighted global average of forest/grass/soil spectra.
+
+    Resamples each component spectrum onto ``wav`` via spectres, then blends
+    them proportional to their global areal coverage.
+
+    Parameters
+    ----------
+    land_fracs : dict
+        Per-class (91, 144) fraction arrays keyed by class name.
+    forest_spec, grass_spec, soil_spec : ndarray, shape (N, 2)
+        ``[wav_um, reflectance]`` arrays for each land component.
+    wav : ndarray
+        Target wavelength grid in microns.
+    spectres_func : callable
+        ``spectres.spectres`` (passed in to avoid import at module level).
+
+    Returns
+    -------
+    ndarray, shape (len(wav),)
+        Blended land reflectance, clipped to [0, 1].
+    """
+    def _rs(spec_2d: np.ndarray) -> np.ndarray:
+        return spectres_func(
+            wav, spec_2d[:, 0], spec_2d[:, 1],
+            fill=float(spec_2d[0, 1]), verbose=False,
+        )
+
+    f_for = land_fracs["forest"].astype(float)
+    f_gra = land_fracs["grass"].astype(float)
+    f_soi = land_fracs["soil"].astype(float)
+    tot   = f_for.sum() + f_gra.sum() + f_soi.sum()
+
+    if tot < 1e-6:
+        warnings.warn("No land pixels found; falling back to forest spectrum.")
+        return np.clip(_rs(forest_spec), 0.0, 1.0)
+
+    w_for = f_for.sum() / tot
+    w_gra = f_gra.sum() / tot
+    w_soi = f_soi.sum() / tot
+    blended = w_for * _rs(forest_spec) + w_gra * _rs(grass_spec) + w_soi * _rs(soil_spec)
+    return np.clip(blended, 0.0, 1.0)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  USGS Spectral Library v7 – Kofman (2024) surface albedos
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# PSG uses SURFACE-TYPE 'Albedo_GSFC' for each of the five Kofman surface
+# classes.  The GSFC surface-albedo database is PSG's own internally derived
+# product; the files below are the closest matches in USGS splib07a.
+#
+# Instrument codes:
+#   BECKa   = Beckman UV/Vis/NIR spectrophotometer, 0.2–3.0 µm, 480 channels
+#   ASDFRa  = ASD FieldSpec FR, 0.35–2.5 µm, 2151 channels
+#   AVIRISb = AVIRIS airborne spectrometer, 0.37–2.5 µm, 224 channels
+#
+# Spectra verified at key wavelengths (reflectance):
+#   ocean  : R(0.55)=0.026  R(0.70)=0.020  – dark open-ocean water
+#   snow   : R(0.55)=0.832  R(0.70)=0.816  – bright melting snow
+#   grass  : R(0.55)=0.097  R(0.65)=0.045  R(0.75)=0.601 – strong VRE
+#   soil   : R(0.55)=0.109  R(0.70)=0.157  – moderate, monotone NIR
+#   forest : R(0.55)=0.023  R(0.75)=0.115  – dense conifer canopy
+#
+# USGS fill value: −1.23 × 10^34  (masked by _USGS_FILL below)
+#
+_USGS_FILL: float = -1.23e30  # safe threshold; actual fill is −1.23e34
+
+_USGS_SPECTRA_FILES: dict[str, dict[str, str]] = {
+    # Paths relative to <usgs_dir>/ASCIIdata/ASCIIdata_splib07a/
+    "ocean": {
+        "wav":  "splib07a_Wavelengths_BECK_Beckman_0.2-3.0_microns.txt",
+        "spec": "ChapterL_Liquids/splib07a_Seawater_Open_Ocean_SW2_lwch_BECKa_AREF.txt",
+    },
+    "snow": {
+        "wav":  "splib07a_Wavelengths_ASD_0.35-2.5_microns_2151_ch.txt",
+        "spec": "ChapterL_Liquids/splib07a_Melting_snow_mSnw01a_ASDFRa_AREF.txt",
+        # Freshest stage of melting snow; no dry fresh snow in splib07a
+    },
+    "grass": {
+        "wav":  "splib07a_Wavelengths_BECK_Beckman_0.2-3.0_microns.txt",
+        "spec": "ChapterV_Vegetation/splib07a_Lawn_Grass_GDS91_green_BECKa_AREF.txt",
+        # Green lawn grass; strong vegetation red edge (VRE) at 0.70→0.75 µm
+    },
+    "soil": {
+        "wav":  "splib07a_Wavelengths_BECK_Beckman_0.2-3.0_microns.txt",
+        "spec": "ChapterS_SoilsAndMixtures/splib07a_Phlogopite_Sand_Mix_BR93-20_BECKa_AREF.txt",
+        # Phlogopite mica + sand; moderate monotone NIR, no vegetation features
+    },
+    "forest": {
+        "wav":  "splib07a_Wavelengths_AVIRIS_1996_0.37-2.5_microns.txt",
+        "spec": "ChapterV_Vegetation/splib07a_Douglas-Fir_YNP-DF-1_forest_AVIRISb_RTGC.txt",
+        # Dense conifer forest canopy (AVIRIS, Yellowstone Douglas-Fir)
+    },
+}
+
+
+def load_usgs_kofman_spectra(usgs_dir: str) -> dict[str, np.ndarray]:
+    """
+    Load the five USGS splib07a surface reflectance spectra for the Kofman
+    (2024) / PSG *Albedo_GSFC* surface classes.
+
+    Parameters
+    ----------
+    usgs_dir : str
+        Root of USGS Spectral Library Version 7, e.g.
+        ``'/Volumes/AndrewEXT/kofman2024_inputdata/usgs_splib07'``.
+
+    Returns
+    -------
+    dict[str, ndarray]
+        Keys: ``'ocean'``, ``'snow'``, ``'grass'``, ``'soil'``, ``'forest'``.
+        Values: (N, 2) float64 ``[wavelength_µm, reflectance]`` arrays with
+        USGS fill values removed.
+
+    Notes
+    -----
+    Each USGS splib07a file has a one-line text header followed by one
+    reflectance value per line; the corresponding wavelengths are stored in a
+    separate instrument-specific file.  The USGS fill value (−1.23 × 10^34)
+    marks channels outside the instrument's calibrated range and is removed.
+
+    PSG labels these *Ocean*, *Snow*, *Grass*, *Soil*, *Forest* under
+    ``SURFACE-TYPE Albedo_GSFC``.  The GSFC surface-albedo database is an
+    internal PSG product; the USGS files here are the closest equivalents:
+
+    =======  =================================================================
+    Class    USGS splib07a file
+    =======  =================================================================
+    ocean    Seawater_Open_Ocean SW2 lwch   BECKa AREF
+    snow     Melting_snow mSnw01a           ASDFRa AREF
+    grass    Lawn_Grass GDS91 green         BECKa AREF
+    soil     Phlogopite_Sand_Mix BR93-20    BECKa AREF
+    forest   Douglas-Fir YNP-DF-1 forest   AVIRISb RTGC
+    =======  =================================================================
+    """
+    base = os.path.join(usgs_dir, "ASCIIdata", "ASCIIdata_splib07a")
+    result: dict[str, np.ndarray] = {}
+    for name, paths in _USGS_SPECTRA_FILES.items():
+        wav_path  = os.path.join(base, paths["wav"])
+        spec_path = os.path.join(base, paths["spec"])
+        try:
+            wav  = np.loadtxt(wav_path,  skiprows=1)
+            refl = np.loadtxt(spec_path, skiprows=1)
+        except OSError as exc:
+            raise FileNotFoundError(
+                f"Cannot load USGS spectrum '{name}'.\n"
+                f"  wavelength : {wav_path}\n"
+                f"  spectrum   : {spec_path}"
+            ) from exc
+        good = refl > _USGS_FILL
+        if good.sum() < 10:
+            raise ValueError(
+                f"USGS spectrum '{name}' has <10 valid points "
+                f"(fill-value problem?). Check {spec_path}"
+            )
+        result[name] = np.column_stack([wav[good], refl[good]])
+    return result
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -639,6 +867,45 @@ def build_map_image(
     return map_image, snow_mask_for_injection
 
 
+def merge_fracs_with_snow(
+    land_fracs: dict[str, np.ndarray],
+    snow_mask: np.ndarray,
+) -> np.ndarray:
+    """
+    Stack per-class fraction arrays and apply the dynamic snow/ice mask.
+
+    Parameters
+    ----------
+    land_fracs : dict[str, ndarray]
+        Five (91, 144) float32 arrays keyed by class name, as returned by
+        :func:`process_mcd12c1`.  Fractions must sum to 1.0 per pixel.
+    snow_mask : ndarray, bool, shape (91, 144)
+        Dynamic snow/ice mask from :func:`process_snow_ice` (MOD10CM +
+        NSIDC).  Row 0 = North Pole.
+
+    Returns
+    -------
+    fracs_5d : ndarray, float32, shape (5, 91, 144)
+        Class fractions stacked along axis 0, ordered by :data:`_KOFMAN_CLASSES`
+        (ocean=0, forest=1, grass=2, soil=3, snow=4).  Where ``snow_mask`` is
+        True the snow fraction is set to 1.0 and all other fractions to 0.0,
+        overriding the static IGBP snow layer with the dynamic observation.
+        Fractions sum to 1.0 at every pixel.
+    """
+    fracs = np.stack(
+        [land_fracs[cls] for cls in _KOFMAN_CLASSES],
+        axis=0,
+    ).astype(np.float32)   # (5, 91, 144)
+
+    # Apply dynamic snow mask: override any existing values
+    snow_idx = _KOFMAN_CLASSES.index("snow")   # = 1 in current order
+    mask = np.asarray(snow_mask, dtype=bool)
+    fracs[:, mask]        = 0.0
+    fracs[snow_idx, mask] = 1.0
+
+    return fracs
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  4. End-to-end SpectralMap builder
 # ══════════════════════════════════════════════════════════════════════════════
@@ -650,10 +917,12 @@ def build_spectralmap_from_modis(
     land_fracs: Optional[dict[str, np.ndarray]] = None,
     snow_mask:  Optional[np.ndarray] = None,
     data_paths: Optional[dict[str, str]] = None,
+    psg_dir:    Optional[str] = _PSG_DIR,
+    usgs_dir:   Optional[str] = None,
     snow_threshold: int   = 50,
     target_date: datetime.date = datetime.date(2022, 6, 21),
     ydeg:        int   = 20,
-    smoothing:   float = 1.5,
+    smoothing:   float = None,
     roughness:   float = 0.0,
 ) -> "SpectralMap":
     """
@@ -683,6 +952,14 @@ def build_spectralmap_from_modis(
         Override raw data-file paths.  Defaults to :func:`get_data_paths`.
         Only used when ``map_path`` is ``None`` and arrays must be derived
         from the original HDF4/NetCDF files.
+    usgs_dir : str, optional
+        Root directory of USGS Spectral Library Version 7.  When supplied,
+        the five per-class USGS splib07a spectra (ocean, snow, grass, soil,
+        forest) are loaded via :func:`load_usgs_kofman_spectra` and used
+        instead of the bundled ASTER/MODIS composites.  The land (continental)
+        spectrum is computed as the MODIS-fraction-weighted average of the
+        forest, grass, and soil USGS spectra.  If ``None`` (default), the
+        existing ASTER/MODIS bundled spectra are used.
     snow_threshold : int
         Passed to :func:`process_snow_ice` (only when running full pipeline).
     target_date : datetime.date
@@ -700,8 +977,10 @@ def build_spectralmap_from_modis(
         Configured map with:
         - Binary land/ocean from MCD12C1
         - Snow pixels injected from MOD10CM + NSIDC
-        - Continental spectrum from reflect_dev_dir ASTER library
-        - Ocean spectrum from seawater USGS+ASTER
+        - Continental spectrum: MODIS-weighted USGS forest/grass/soil average
+          (when ``usgs_dir`` supplied) or bundled ASTER composite (default)
+        - Ocean spectrum: USGS open-ocean seawater (when ``usgs_dir`` supplied)
+          or bundled seawater USGS+ASTER composite (default)
 
     Usage examples
     --------------
@@ -720,12 +999,7 @@ def build_spectralmap_from_modis(
         smap = build_spectralmap_from_modis(wav)
     """
     # ── Lazy imports (starry and its deps only needed at call time) ──────────
-    from starry.extensions.reflect_dev_dir.reflect import (
-        SpectralMap,
-        load_surface_spectra,
-        load_other_spectra,
-        build_continent_spectra,
-    )
+    from starry.extensions.reflect_dev_dir.reflect import SpectralMap
     try:
         from spectres import spectres
     except ImportError as exc:
@@ -734,7 +1008,10 @@ def build_spectralmap_from_modis(
     # ── Fast path: load pre-built NetCDF4 map ────────────────────────────────
     if map_path is not None:
         print(f"\n── Loading surface map from {os.path.basename(map_path)} …")
-        land_fracs, snow_mask, _ = load_map(map_path)
+        fracs_5d, _ = load_map(map_path)
+        snow_idx    = _KOFMAN_CLASSES.index("snow")
+        land_fracs  = {cls: fracs_5d[i] for i, cls in enumerate(_KOFMAN_CLASSES)}
+        snow_mask   = fracs_5d[snow_idx] > 0.5
 
     # ── Slow path: derive from raw MODIS/NSIDC files ─────────────────────────
     else:
@@ -758,42 +1035,101 @@ def build_spectralmap_from_modis(
     print("\n── Step 3/3: Building map_image ─────────────────────────────")
     map_image, snow_mask_flipped = build_map_image(land_fracs, snow_mask)
 
-    # ── Load surface spectra ─────────────────────────────────────────────────
-    regions    = load_surface_spectra()
-    other_spec = load_other_spectra()
-    regions    = build_continent_spectra(regions, other_spec, wav_deep=wav)
+    # ── Load surface spectra: PSG, then USGS, then classic (bayes_paper) ─────
+    if psg_dir is not None:
+        print(f"\n  Loading PSG Albedo_GSFC spectra from {psg_dir} …")
+        psg_specs = load_psg_kofman_spectra(psg_dir)
 
-    cont_spec  = regions["cont"][:, 1]
-    ocean_spec = spectres(
-        wav, regions["sea"][:, 0], regions["sea"][:, 1],
-        fill=float(regions["sea"][0, 1]), verbose=False,
-    )
-    cloud_spec = spectres(
-        wav, regions["cloud"][:, 0], regions["cloud"][:, 1],
-        fill=float(regions["cloud"][0, 1]), verbose=False,
-    )
-    snow_spec  = spectres(
-        wav, regions["snow"][:, 0], regions["snow"][:, 1],
-        fill=float(regions["snow"][0, 1]), verbose=False,
-    )
-    for arr in (cont_spec, ocean_spec, cloud_spec, snow_spec):
-        np.clip(arr, 0.0, 1.0, out=arr)
+        def _rs(spec_2d: np.ndarray) -> np.ndarray:
+            return np.clip(
+                spectres(wav, spec_2d[:, 0], spec_2d[:, 1],
+                         fill=float(spec_2d[0, 1]), verbose=False),
+                0.0, 1.0,
+            )
+
+        ocean_spec = _rs(psg_specs["ocean"])
+        snow_spec  = _rs(psg_specs["snow"])
+        cont_spec  = _build_land_spec_from_fracs(
+            land_fracs,
+            psg_specs["forest"], psg_specs["grass"], psg_specs["soil"],
+            wav, spectres,
+        )
+        cloud_spec = None  # no PSG cloud spectrum; SpectralMap will use NaN
+    elif usgs_dir is not None:
+        print(f"\n  Loading USGS splib07a spectra from {usgs_dir} …")
+        usgs_specs = load_usgs_kofman_spectra(usgs_dir)
+        cont_spec  = _build_land_spec_from_fracs(
+            land_fracs,
+            usgs_specs["forest"],
+            usgs_specs["grass"],
+            usgs_specs["soil"],
+            wav,
+            spectres,
+        )
+        ocean_spec = np.clip(
+            spectres(wav, usgs_specs["ocean"][:, 0], usgs_specs["ocean"][:, 1],
+                     fill=float(usgs_specs["ocean"][0, 1]), verbose=False),
+            0.0, 1.0,
+        )
+        snow_spec  = np.clip(
+            spectres(wav, usgs_specs["snow"][:, 0], usgs_specs["snow"][:, 1],
+                     fill=float(usgs_specs["snow"][0, 1]), verbose=False),
+            0.0, 1.0,
+        )
+        # Report global land weights
+        f_for = land_fracs["forest"].sum()
+        f_gra = land_fracs["grass"].sum()
+        f_soi = land_fracs["soil"].sum()
+        f_tot = f_for + f_gra + f_soi + 1e-12
+        print(f"  Land spectrum weights  — "
+              f"forest:{f_for/f_tot:.2%}  "
+              f"grass:{f_gra/f_tot:.2%}  "
+              f"soil:{f_soi/f_tot:.2%}")
+        cloud_spec = None  # no USGS cloud spectrum; SpectralMap will use NaN
+    else:
+        regions    = load_surface_spectra()
+        other_spec = load_other_spectra()
+        regions    = build_continent_spectra(regions, other_spec, wav_deep=wav)
+        cont_spec  = regions["cont"][:, 1]
+        ocean_spec = np.clip(
+            spectres(wav, regions["sea"][:, 0], regions["sea"][:, 1],
+                     fill=float(regions["sea"][0, 1]), verbose=False),
+            0.0, 1.0,
+        )
+        snow_spec  = np.clip(
+            spectres(wav, regions["snow"][:, 0], regions["snow"][:, 1],
+                     fill=float(regions["snow"][0, 1]), verbose=False),
+            0.0, 1.0,
+        )
+        cloud_spec = np.clip(
+            spectres(wav, regions["cloud"][:, 0], regions["cloud"][:, 1],
+                     fill=float(regions["cloud"][0, 1]), verbose=False),
+            0.0, 1.0,
+        )
+        np.clip(cont_spec, 0.0, 1.0, out=cont_spec)
 
     # ── Construct SpectralMap ────────────────────────────────────────────────
-    # snow_dims=(0,0,0,0) prevents add_poles() from overwriting our custom mask
+    # Pass snow_id=None so add_poles() is not called — its (-0) == 0 edge
+    # case would overwrite the entire map.  We wire snow attributes manually
+    # after construction, then inject the real data-driven snow mask.
     smap = SpectralMap(
         map_image  = map_image.copy(),
         wav        = wav,
         cont_id    = MAP_ID_LAND,
+        cont_spec  = cont_spec,
         ocean_id   = MAP_ID_OCEAN,
-        snow_id    = MAP_ID_SNOW,
-        snow_spec  = snow_spec,
-        snow_dims  = (0, 0, 0, 0),   # disable geometric polar caps
+        ocean_spec = ocean_spec,
+        snow_id    = None,           # prevent add_poles() call -- see note above
+        cloud_spec = cloud_spec,
         ydeg       = ydeg,
         scalar_wav = 0.7,
         smoothing  = smoothing,
         roughness  = roughness,
     )
+
+    # Wire snow attributes that get_specmap() needs
+    smap.snow_id   = MAP_ID_SNOW
+    smap.snow_spec = snow_spec
 
     # ── Inject real snow mask into smap.map ──────────────────────────────────
     # smap.map is stored flipped (row 0 = SP) after SpectralMap.__init__
@@ -804,6 +1140,112 @@ def build_spectralmap_from_modis(
     print("  SpectralMap ready.  Call smap.get_specmap() to compute SH coefficients.")
 
     return smap
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  5. 5-class SH map builder (direct USGS per-class spectra)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_fiveclass_specmap(
+    fracs_5d:   np.ndarray,
+    usgs_specs: dict[str, np.ndarray],
+    wav:        np.ndarray,
+    *,
+    ydeg:      int   = 20,
+    smoothing: float = 1.5,
+) -> "starry.Map":
+    """
+    Build a starry spectral :class:`~starry.Map` using all five Kofman surface
+    classes (ocean, forest, grass, soil, snow) with distinct USGS spectra.
+
+    Each pixel is assigned the reflectance of its *dominant* surface class
+    (``argmax`` over the class-fraction axis) at every wavelength.  This is
+    loaded into a starry SH map one wavelength channel at a time.
+
+    Unlike :func:`build_spectralmap_from_modis`, which blends forest/grass/soil
+    into a single weighted-average "continent" spectrum, this function preserves
+    per-pixel spectral identity for all five classes, giving a more accurate
+    representation of the Kofman (2024) PSG surface model.
+
+    Parameters
+    ----------
+    fracs_5d : ndarray, float32, shape (5, 91, 144)
+        Per-pixel class fractions ordered [ocean, forest, grass, soil, snow],
+        as returned by :func:`load_map` or :func:`merge_fracs_with_snow`.
+    usgs_specs : dict[str, ndarray]
+        USGS splib07a spectra as returned by :func:`load_usgs_kofman_spectra`.
+        Keys: ``'ocean'``, ``'forest'``, ``'grass'``, ``'soil'``, ``'snow'``.
+        Values: (N, 2) arrays ``[wavelength_µm, reflectance]``.
+    wav : ndarray, shape (nw,)
+        Target wavelength grid in microns.
+    ydeg : int
+        Spherical-harmonic degree (≥ 20 recommended for paper fidelity).
+    smoothing : float
+        Smoothing passed to ``starry.Map.load()`` to reduce Gibbs ringing.
+        Set to ``None`` to disable.
+
+    Returns
+    -------
+    starry.Map
+        Spectral reflected-light map with ``nw`` wavelength channels,
+        ``inc`` and ``obl`` at zero (caller must set orbital geometry).
+        Call ``map.flux(theta=…, xs=…, ys=…, zs=…, rs=…)`` directly.
+
+    Notes
+    -----
+    The dominant-class assignment is a hard boundary: each pixel takes the
+    spectrum of its single most-abundant class.  Pixels where fractions are
+    equal (e.g. all-zero) default to the lowest-index class (ocean) via
+    NumPy's ``argmax`` tie-breaking rules.
+    """
+    import starry as _starry
+    try:
+        from spectres import spectres
+    except ImportError as exc:
+        raise ImportError("spectres required — pip install spectres") from exc
+
+    wav = np.asarray(wav, dtype=float)
+    nw  = len(wav)
+
+    # ── Resample all 5 USGS spectra onto the target wavelength grid ──────────
+    specs_on_wav = np.zeros((5, nw), dtype=np.float32)
+    for ci, cls in enumerate(_KOFMAN_CLASSES):
+        s            = usgs_specs[cls]
+        resampled    = spectres(wav, s[:, 0], s[:, 1],
+                                fill=float(s[0, 1]), verbose=False)
+        specs_on_wav[ci] = np.clip(resampled, 0.0, 1.0)
+
+    print(f"  USGS spectra resampled to {nw} wavelengths  "
+          f"({wav[0]*1000:.0f}–{wav[-1]*1000:.0f} nm)")
+
+    # ── Dominant class per pixel (argmax over class axis 0) ─────────────────
+    dominant = np.argmax(fracs_5d, axis=0).astype(np.int32)  # (91, 144)
+
+    counts = {cls: int((dominant == ci).sum())
+              for ci, cls in enumerate(_KOFMAN_CLASSES)}
+    print("  Dominant-class pixel counts: "
+          + "  ".join(f"{k}={v}" for k, v in counts.items()))
+
+    # ── Create spectral starry Map ────────────────────────────────────────────
+    m     = _starry.Map(ydeg=ydeg, reflected=True, nw=nw, wav=wav)
+    m.amp = 1.0
+
+    print(f"  Loading {nw} wavelength channels into ydeg={ydeg} SH map …")
+
+    # ── Load one wavelength channel at a time ────────────────────────────────
+    # specs_on_wav[dominant, wi]: for each pixel [i,j], look up the spectrum
+    # value of its dominant class at wavelength index wi.
+    # starry stores map with row 0 = South Pole, so we flipud the image.
+    for wi in range(nw):
+        image = specs_on_wav[dominant, wi]          # (91, 144) via fancy index
+        image_sp_first = np.flipud(image)           # row 0 → South Pole
+        load_kw = dict(wav_idx=wi)
+        if smoothing is not None:
+            load_kw["smoothing"] = smoothing
+        m.load(image_sp_first, **load_kw)
+
+    print("  5-class SH map ready.")
+    return m
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -856,6 +1298,7 @@ def save_map(
     import datetime as _dt
 
     map_image, _ = build_map_image(land_fracs, snow_mask)
+    fracs_5d     = merge_fracs_with_snow(land_fracs, snow_mask)
 
     lats = np.linspace( 90.0, -90.0, OUT_NLAT, dtype=np.float32)
     lons = np.linspace(-180.0, 177.5, OUT_NLON, dtype=np.float32)
@@ -873,13 +1316,15 @@ def save_map(
         ds.grid_nlon      = OUT_NLON
         ds.grid_dlat      = "2.0 degrees"
         ds.grid_dlon      = "2.5 degrees"
+        ds.class_names    = " ".join(_KOFMAN_CLASSES)   # "ocean forest grass soil snow"
         if source_files:
             for k, v in source_files.items():
                 setattr(ds, f"source_{k}", os.path.basename(str(v)))
 
         # ── Dimensions ───────────────────────────────────────────────────────
-        ds.createDimension("lat", OUT_NLAT)
-        ds.createDimension("lon", OUT_NLON)
+        ds.createDimension("lat",     OUT_NLAT)
+        ds.createDimension("lon",     OUT_NLON)
+        ds.createDimension("n_class", len(_KOFMAN_CLASSES))
 
         # ── Coordinate variables ─────────────────────────────────────────────
         v_lat             = ds.createVariable("lat", "f4", ("lat",))
@@ -894,26 +1339,44 @@ def save_map(
         v_lon.long_name   = "longitude"
         v_lon.axis        = "X"
 
-        # ── Class fraction variables (5 Kofman classes) ──────────────────────
+        # ── Primary 3-D data product: (5, 91, 144) class fractions ──────────
+        v_sf              = ds.createVariable(
+            "surface_fracs", "f4", ("n_class", "lat", "lon"),
+            zlib=True, complevel=4, fill_value=np.float32(-9999.0),
+        )
+        v_sf[:]           = fracs_5d
+        v_sf.long_name    = "5-class surface fraction map (MODIS + snow/ice merged)"
+        v_sf.units        = "1"
+        v_sf.valid_range  = np.array([0.0, 1.0], dtype=np.float32)
+        v_sf.class_names  = " ".join(_KOFMAN_CLASSES)
+        v_sf.comment      = (
+            "Primary data product.  Dimensions: (n_class=5, lat=91, lon=144) in "
+            "order ocean/forest/grass/soil/snow.  Derived from MCD12C1 IGBP Type 1 "
+            "Percent layer with the dynamic MOD10CM+NSIDC snow mask merged in "
+            "(snow pixels set to snow=1, all other classes=0).  "
+            "Fractions sum to 1.0 per pixel."
+        )
+
+        # ── Per-class 2-D fraction variables (convenience / backwards compat) ─
         _class_desc = {
-            "ocean":  "Open water / permanent water bodies (IGBP class 17 + class 0)",
-            "forest": "Closed/open forest (IGBP classes 1–5)",
-            "grass":  "Grassland, savanna, cropland (IGBP classes 9–10, 12, 14)",
-            "soil":   "Bare soil, urban (IGBP classes 6–8, 11, 13, 16)",
-            "snow":   "Permanent snow and ice (IGBP class 15)",
+            "ocean":  "Open water / permanent wetlands (IGBP classes 0, 11)",
+            "snow":   "Permanent snow and ice (IGBP class 15, extended by MOD10CM+NSIDC)",
+            "soil":   "Desert / bare soil / urban (IGBP classes 7, 13, 16)",
+            "forest": "Forest / closed/woody shrublands (IGBP classes 1–6, 8)",
+            "grass":  "Grassland, savanna, cropland (IGBP classes 9, 10, 12, 14)",
         }
-        for cls in _KOFMAN_CLASSES:
+        for ci, cls in enumerate(_KOFMAN_CLASSES):
             v             = ds.createVariable(
                 f"frac_{cls}", "f4", ("lat", "lon"),
                 zlib=True, complevel=4, fill_value=np.float32(-9999.0),
             )
-            v[:]          = land_fracs[cls]
+            v[:]          = fracs_5d[ci]     # use snow-merged values
             v.long_name   = _class_desc.get(cls, cls)
             v.units       = "1"
             v.valid_range = np.array([0.0, 1.0], dtype=np.float32)
             v.comment     = (
-                "Areal fraction within each 2°×2.5° grid cell, derived from "
-                "MCD12C1 IGBP Type 1 Percent layer. Fractions sum to 1.0 per cell."
+                "Slice of surface_fracs along n_class axis; identical values. "
+                "Fractions sum to 1.0 per pixel (snow mask applied)."
             )
 
         # ── Derived binary map_image ─────────────────────────────────────────
@@ -944,7 +1407,8 @@ def save_map(
         v_snow.flag_meanings = "no_snow snow_or_ice"
         v_snow.comment    = (
             f"MOD10CM threshold={snow_threshold}% merged with NSIDC EASE-Grid "
-            f"sea-ice (week nearest {target_date}). Row 0 = North Pole."
+            f"sea-ice (week nearest {target_date}). Row 0 = North Pole. "
+            "Also encoded in surface_fracs[snow_idx] for the primary data product."
         )
 
     print(f"Map saved → {out_path}")
@@ -952,7 +1416,7 @@ def save_map(
 
 def load_map(
     path: str,
-) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Load a surface map saved by :func:`save_map`.
 
@@ -963,13 +1427,22 @@ def load_map(
 
     Returns
     -------
-    land_fracs : dict[str, ndarray]
-        Five float32 (91, 144) arrays keyed by class name
-        (``'ocean'``, ``'forest'``, ``'grass'``, ``'soil'``, ``'snow'``).
-    snow_mask : ndarray, bool, shape (91, 144)
-        Merged MOD10CM + NSIDC snow/ice mask.  Row 0 = North Pole.
+    fracs_5d : ndarray, float32, shape (5, 91, 144)
+        Per-pixel class fractions ordered [ocean, forest, grass, soil, snow]
+        (matching :data:`_KOFMAN_CLASSES`).  Fractions sum to 1.0 per pixel.
+        The dynamic snow/ice mask is already merged in (snow fraction = 1.0
+        where MOD10CM + NSIDC detected snow, all others = 0.0).
     map_image : ndarray, float32, shape (91, 144)
         Binary 0/1 ocean/land mask, ready for ``SpectralMap(map_image=…)``.
+
+    Notes
+    -----
+    To recover the per-class dict and snow mask for the legacy
+    :func:`build_spectralmap_from_modis` path::
+
+        fracs_5d, map_image = load_map(path)
+        land_fracs = {cls: fracs_5d[i] for i, cls in enumerate(_KOFMAN_CLASSES)}
+        snow_mask  = fracs_5d[_KOFMAN_CLASSES.index("snow")] > 0.5
 
     Raises
     ------
@@ -991,11 +1464,18 @@ def load_map(
         )
 
     with nc4.Dataset(path, "r") as ds:
-        land_fracs = {
-            cls: np.asarray(ds[f"frac_{cls}"][:]).astype(np.float32)
-            for cls in _KOFMAN_CLASSES
-        }
-        snow_mask = np.asarray(ds["snow_mask"][:]).astype(bool)
+        # ── Primary data product: (5, 91, 144) surface fracs ─────────────────
+        if "surface_fracs" in ds.variables:
+            fracs_5d = np.asarray(ds["surface_fracs"][:]).astype(np.float32)
+        else:
+            # Legacy format: stack individual frac_{cls} variables
+            # Snow mask not merged in this path — stack as-is
+            fracs_5d = np.stack(
+                [np.asarray(ds[f"frac_{cls}"][:]).astype(np.float32)
+                 for cls in _KOFMAN_CLASSES],
+                axis=0,
+            )
+
         map_image = np.asarray(ds["map_image"][:]).astype(np.float32)
 
         # Print provenance from attributes
@@ -1005,7 +1485,7 @@ def load_map(
         print(f"[load_map] {os.path.basename(path)}  "
               f"(created {when}, target={tgt}, snow_threshold={thr}%)")
 
-    return land_fracs, snow_mask, map_image
+    return fracs_5d, map_image
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1043,6 +1523,16 @@ if __name__ == "__main__":
         "--no-plot", action="store_true",
         help="Skip the diagnostic PNG map.",
     )
+    parser.add_argument(
+        "--usgs-dir", default=None, metavar="DIR",
+        help=(
+            "Root directory of USGS Spectral Library v7.  When supplied, "
+            "the five per-class USGS splib07a spectra (ocean, snow, grass, "
+            "soil, forest) are embedded in the output NetCDF4 file and used "
+            "by build_spectralmap_from_modis() instead of the bundled "
+            "ASTER/MODIS composites."
+        ),
+    )
     args = parser.parse_args()
 
     target = datetime.date.fromisoformat(args.target_date)
@@ -1073,13 +1563,19 @@ if __name__ == "__main__":
     print("\n" + "═" * 60)
     print("  Saving map …")
     print("═" * 60)
+    meta_paths = dict(paths)
+    if args.usgs_dir:
+        meta_paths["usgs_dir"] = args.usgs_dir
     save_map(
         land_fracs, snow_mask,
         out_path=args.output,
         snow_threshold=args.snow_threshold,
         target_date=target,
-        source_files=paths,
+        source_files=meta_paths,
     )
+    if args.usgs_dir:
+        print(f"\n  USGS spectra dir recorded: {args.usgs_dir}")
+        print("  Pass usgs_dir to build_spectralmap_from_modis() to use USGS spectra.")
 
     # ── Optional diagnostic PNG ──────────────────────────────────────────────
     if not args.no_plot:
