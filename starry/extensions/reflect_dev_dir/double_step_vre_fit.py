@@ -1864,7 +1864,7 @@ if __name__ == "__main__":
         help="Which simulation output to load. Default 'rotational'.",
     )
     parser.add_argument(
-        "--rotation-mode", choices=["tidally_locked", "resonant_3_2", "sidereal_24h"],
+        "--rotation-mode", choices=["tidally_locked", "resonant_3_2", "sidereal_24h", "sidereal_8h", "sidereal_72h"],
         default="tidally_locked", help="Only used when --source=rotational.",
     )
     parser.add_argument(

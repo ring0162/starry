@@ -1,0 +1,23 @@
+# Fitting environment for double_step_vre_fit.py ONLY. Deliberately separate from the
+# simulation env: it has no `starry` dependency at all (it just reads the HDF5 grids),
+# and it needs newer numpy/scipy/arviz than pymc3 3.11.6 tolerates -- upgrading arviz
+# inside the simulation env would break pymc3/theano (confirmed with a pip dry run).
+#
+#   conda env create -f environment_fit.yml
+#   conda activate starry_fit
+name: starry_fit
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.9
+  - numpy=1.26
+  - scipy=1.12
+  - h5py
+  - matplotlib
+  - pandas
+  - xarray
+  - pip
+  - pip:
+      - dynesty==2.1.5
+      - arviz==0.17.1   # az.loo/az.waic field names (.elpd_loo/.se) differ in 0.12.x
