@@ -339,7 +339,7 @@ if __name__ == "__main__":
              "'rotational' (proxima_rotational_phase_grid.py). Default 'rotational'.",
     )
     parser.add_argument(
-        "--rotation-mode", choices=["tidally_locked", "sidereal_24h"], default="tidally_locked",
+        "--rotation-mode", choices=["tidally_locked", "resonant_3_2", "sidereal_24h", "sidereal_8h", "sidereal_72h"], default="tidally_locked",
         help="Only used when --source=rotational.",
     )
     parser.add_argument("--variant", choices=["glint_on", "glint_off"], default="glint_on")

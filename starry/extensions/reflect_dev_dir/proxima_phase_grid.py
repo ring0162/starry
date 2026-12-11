@@ -485,6 +485,13 @@ def harmonic_decomposition(spectra, variance_threshold=CONVERGENCE_VARIANCE_THRE
     power = np.abs(fft_coeffs) ** 2
 
     ac_power = power[1:]
+    if ac_power.shape[0] == 0:
+        # A single-point "periodic" grid (e.g. proxima_rotational_phase_grid.py's
+        # sidereal_8h mode, where one run already sweeps >360 deg of rotation so only
+        # one starting phase exists) has no AC component at all -- the argmax/cumsum
+        # below would fail on an empty axis. Zero retained harmonics, by definition.
+        return dict(power=power, retained_harmonics=np.zeros(spectra.shape[1], dtype=int),
+                    ntheta=ntheta)
     total_ac = np.sum(ac_power, axis=0)
     total_ac_safe = np.where(total_ac > 0, total_ac, 1.0)
     cumulative = np.cumsum(ac_power, axis=0) / total_ac_safe[None, :]

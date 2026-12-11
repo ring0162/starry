@@ -54,6 +54,8 @@ Usage:
     python proxima_rotational_phase_grid.py --rotation-mode tidally_locked
     python proxima_rotational_phase_grid.py --rotation-mode resonant_3_2
     python proxima_rotational_phase_grid.py --rotation-mode sidereal_24h
+    python proxima_rotational_phase_grid.py --rotation-mode sidereal_8h
+    python proxima_rotational_phase_grid.py --rotation-mode sidereal_72h
     python proxima_rotational_phase_grid.py --test --rotation-mode tidally_locked  # smoke test
 """
 
@@ -97,6 +99,9 @@ from starry.extensions.reflect_dev_dir.proxima_phase_grid import (
     build_hamster_specmap_and_stellar_spectrum, build_kofman_specmap_and_stellar_spectrum,
     KOFMAN_YDEG_DEFAULT, harmonic_decomposition, _git_commit,
 )
+from starry.extensions.reflect_dev_dir.vre_metric import (
+    compute_vre, RR_BAND_NM, RI_BAND_NM,
+)
 
 SURFACE_MODEL_BUILDERS = {
     "hamster": build_hamster_specmap_and_stellar_spectrum,
@@ -134,6 +139,8 @@ ROTATION_MODES = {
                                              # 7.4564 days -- faster than the
                                              # orbit but not synchronous.
     "sidereal_24h": 1.0,                    # prot = 1 day, independent of porb
+    "sidereal_8h": 1.0 / 3.0,               # prot = 8 hours (1/3 day)
+    "sidereal_72h": 3.0,                    # prot = 3 days
 }
 
 OVERLAP_FRACTION = 0.5  # fallback: consecutive starting-phase run windows
@@ -146,6 +153,12 @@ STEP_DEG_BY_MODE = {
                                #    ~60% overlap between neighbors)
     "sidereal_24h": 45.0,      # -> 8 starting phases (sweep=150 deg/run,
                                #    still 70% overlap between neighbors)
+    "sidereal_8h": 360.0,      # sweep=450 deg/run > 360, so compute_rotational_
+                               #    phase_grid() collapses this to ONE starting
+                               #    phase (every run already sees the full
+                               #    surface); step is unused
+    "sidereal_72h": 15.0,      # -> 24 starting phases (sweep=50 deg/run,
+                               #    70% overlap between neighbors)
 }
 QUADRATURE_SCAN_N = 7201  # theta_orb scan resolution for root-finding alpha=90
 QUADRATURE_DEGENERATE_TOL_DEG = 0.5  # if alpha never departs this far from
@@ -800,6 +813,24 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
             maxshape=(n_inc, n_phases, nwav), dtype="f8", **comp_kwargs,
         )
 
+    # Vegetation red edge (VRE) metric, VRE = (Ri - Rr)/Rr -- see vre_metric.py for the
+    # definition/bands. One value per (inclination, starting phase) per glint variant,
+    # plus the two band means it's built from.
+    for variant in ["glint_off", "glint_on"]:
+        for name in ["vre", "vre_Rr", "vre_Ri"]:
+            f.create_dataset(
+                f"{name}_{variant}", shape=(n_inc, n_phases), maxshape=(n_inc, n_phases),
+                dtype="f8", **comp_kwargs,
+            )
+    f.attrs["vre_definition"] = (
+        "VRE = (Ri - Rr)/Rr computed from reflectance_{variant}; Rr = unweighted mean "
+        f"reflectance over wav in [{RR_BAND_NM[0]:g}, {RR_BAND_NM[1]:g}] nm, Ri = same "
+        f"over [{RI_BAND_NM[0]:g}, {RI_BAND_NM[1]:g}] nm (inclusive; see vre_metric.py). "
+        "Datasets vre_{variant}, vre_Rr_{variant}, vre_Ri_{variant}."
+    )
+    f.attrs["vre_Rr_band_nm"] = np.array(RR_BAND_NM)
+    f.attrs["vre_Ri_band_nm"] = np.array(RI_BAND_NM)
+
     f.create_dataset("visible_fraction", shape=(n_inc, n_phases), maxshape=(n_inc, n_phases), dtype="f8")
 
     f.attrs["harmonic_decomposition_note"] = (
@@ -809,7 +840,7 @@ def open_output_file(rotation_mode, prot_days, obliquity_deg, n_inc, n_phases, n
         "n_phases//2+1 frequency bins; retained_harmonic_count is the number of "
         "harmonics needed to capture CONVERGENCE_VARIANCE_THRESHOLD of the AC "
         "power. NOTE: n_phases differs hugely by rotation_mode (72 for "
-        "tidally_locked, 45 for resonant_3_2, 8 for sidereal_24h), so raw "
+        "tidally_locked, 45 for resonant_3_2, 8 for sidereal_24h, 1 for sidereal_8h, 24 for sidereal_72h), so raw "
         "retained-harmonic counts are NOT directly comparable across rotation "
         "modes or against the "
         "orbital-phase grid's 1074-point theta_orb decomposition -- see "
@@ -963,6 +994,12 @@ def process_rotation_combination(h5f, i_inc, inclination_deg, obliquity_deg, spe
     h5f["perfect_reflector_full"][i_inc] = perfect_full
     h5f["reflectance_glint_off"][i_inc] = reflectance_off
     h5f["reflectance_glint_on"][i_inc] = reflectance_on
+    wav_nm = np.asarray(wav, dtype=float) * 1000.0
+    for variant, refl in (("glint_off", reflectance_off), ("glint_on", reflectance_on)):
+        vre, vre_rr, vre_ri = compute_vre(wav_nm, refl)
+        h5f[f"vre_{variant}"][i_inc] = vre
+        h5f[f"vre_Rr_{variant}"][i_inc] = vre_rr
+        h5f[f"vre_Ri_{variant}"][i_inc] = vre_ri
     h5f["visible_fraction"][i_inc] = visible_fraction
     h5f["grid/theta_rot_deg"][i_inc] = theta_rot_grid
     h5f["grid/alpha_deg"][i_inc] = alpha_grid
@@ -1316,7 +1353,8 @@ if __name__ == "__main__":
         help="Rotation-period assumption: 'tidally_locked' (prot=porb=11.18465 d), "
              "'resonant_3_2' (prot=(2/3)*porb=7.4564 d, a Mercury-like 3:2 spin-orbit "
              "resonance -- faster than the orbit but not synchronous), or "
-             "'sidereal_24h' (prot=1 d, independent of the orbital period).",
+             "'sidereal_24h' (prot=1 d), 'sidereal_8h' (prot=8 h) or 'sidereal_72h' "
+             "(prot=3 d), all independent of the orbital period.",
     )
     parser.add_argument(
         "--hamster-cache", type=str, default=None,
