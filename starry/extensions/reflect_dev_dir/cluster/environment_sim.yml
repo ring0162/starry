@@ -1,11 +1,11 @@
-# Simulation environment (proxima_phase_grid.py / proxima_rotational_phase_grid.py,
-# vre_metric.py, the PCA/NMF/diagnostic scripts). Mirrors the working local env
-# `starry_dev25_arm64` (python 3.9). The numpy/scipy pins are NOT optional: pymc3 3.11.6
-# (a hard dependency of starry) declares numpy<1.22.2 and scipy>=1.7.3,<1.8.0, and
-# Theano-PyMC 1.1.2 breaks on newer numpy. Do not "upgrade" them.
+# Simulation environment base (conda-native pieces only). The Python packages are installed
+# from requirements_sim.txt with `pip --no-deps`, because a normal dependency solve of this
+# set is unsatisfiable: pymc3 3.11.6 forces numpy 1.22.1 / scipy 1.7.3, while astropy 6 and
+# xarray 2023.12 declare newer minimums (they run fine anyway -- this is the tested local set).
 #
 #   conda env create -f environment_sim.yml
 #   conda activate starry_sim
+#   pip install --no-deps -r requirements_sim.txt
 #   (then build starry itself -- see CLUSTER_SETUP.md, step 3)
 name: starry_sim
 channels:
@@ -18,21 +18,5 @@ dependencies:
   - pip
   - setuptools<71
   - pybind11
-  - compilers          # gcc/g++/gfortran for the starry C++ extension AND theano's JIT
+  - compilers          # gcc/g++ for the starry C++ extension AND theano's JIT
   - openblas
-  - h5py=3.11
-  - matplotlib=3.8
-  - astropy=6.0
-  - pandas=2.0
-  - xarray=2023.12
-  - netcdf4
-  - scikit-learn
-  - pillow
-  - pip:
-      - pymc3==3.11.6
-      - pymc3-ext==0.1.1
-      - theano-pymc==1.1.2
-      - aesara-theano-fallback==0.1.0
-      - exoplanet==0.6.0
-      - arviz==0.12.1
-      - spectres==2.2.2   # imported at module level by obs_noise.py -> required

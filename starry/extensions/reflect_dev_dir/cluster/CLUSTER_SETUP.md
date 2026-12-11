@@ -42,6 +42,9 @@ repo.) For `--surface-model kofman` runs also copy `kofman_surface_map.nc` into
 ```bash
 module load anaconda   # or miniforge/mambaforge -- site specific
 conda env create -f starry/extensions/reflect_dev_dir/cluster/environment_sim.yml
+conda activate starry_sim
+# --no-deps is REQUIRED: this exact package set is unsatisfiable under a normal solve
+pip install --no-deps -r starry/extensions/reflect_dev_dir/cluster/requirements_sim.txt
 conda env create -f starry/extensions/reflect_dev_dir/cluster/environment_fit.yml
 ```
 
