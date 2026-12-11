@@ -1037,7 +1037,20 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
             f"that script's --help; it also supports building straight from raw MODIS/"
             f"NSIDC files), or pass kofman_map_path= at an existing cache."
         )
-    land_fracs, snow_mask, map_image = load_map(kofman_map_path)
+    # load_map() returns (fracs_5d, map_image) since commit 6c0d000b; this function needs
+    # the ocean fraction, the snow/ice mask and the land/ocean image separately.
+    from starry.extensions.reflect_dev_dir.kofman2024_surface_map import _KOFMAN_CLASSES
+    import netCDF4 as nc4
+    fracs_5d, map_image = load_map(kofman_map_path)
+    ocean_frac = fracs_5d[_KOFMAN_CLASSES.index("ocean")]
+    with nc4.Dataset(kofman_map_path, "r") as _ds:
+        if "snow_mask" in _ds.variables:
+            # Files written by save_map() carry the merged MOD10CM+NSIDC snow/ice mask
+            # explicitly -- use it as-is. (For the legacy per-class format, frac_snow > 0.5
+            # is NOT equivalent: it selected 1308 cells vs the 2615 in snow_mask.)
+            snow_mask = np.asarray(_ds["snow_mask"][:]).astype(bool)
+        else:
+            snow_mask = fracs_5d[_KOFMAN_CLASSES.index("snow")] > 0.5
     print(f"Building Kofman et al. (2024) 5-class surface map from real MODIS/NSIDC data "
           f"({kofman_map_path}) (ydeg={ydeg}, snow={include_snow})...", flush=True)
     kofman_spectra = build_earth_spectra(wav)
@@ -1096,7 +1109,7 @@ def build_kofman_specmap_and_stellar_spectrum(wav=None, ydeg=KOFMAN_YDEG_DEFAULT
     # np.flipud(map_image)); confirmed empirically this session: un-flipped gave a +0.64
     # row-wise correlation between albedo and ocean fraction (should be strongly
     # negative), flipped gives -0.93.
-    ocean_mask = np.flipud(land_fracs["ocean"])
+    ocean_mask = np.flipud(ocean_frac)
 
     other_spec = load_other_spectra()
     native_wav_um, native_flux = other_spec["prox_cen_muscles"][:, 0], other_spec["prox_cen_muscles"][:, 1]
